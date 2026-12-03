@@ -373,9 +373,6 @@ int pojavInit(BOOL useStackQueue) {
     return JNI_TRUE;
 }
 
-// Krypton hand-off to libng_gl4es, defined in ctxbridges/gl_bridge.m.
-void krypton_prepare(void *ngLib, void *glesHandle, void *eglHandle);
-
 int pojavInitOpenGL() {
     NSString *renderer = NSProcessInfo.processInfo.environment[@"AMETHYST_RENDERER"];
     // The Metal path exposes the host CAMetalLayer through SDL; a
@@ -389,13 +386,9 @@ int pojavInitOpenGL() {
         return JNI_TRUE;
     }
     BOOL isAuto = [renderer isEqualToString:@"auto"];
-    BOOL isKrypton = [renderer isEqualToString:@ RENDERER_NAME_KRYPTON];
-    void *ngGlesHandle = NULL, *ngEglHandle = NULL;
-    if (isAuto || isKrypton || [renderer isEqualToString:@ RENDERER_NAME_GL4ES]) {
+    if (isAuto || [renderer isEqualToString:@ RENDERER_NAME_GL4ES]) {
         // At this point, if renderer is still auto (unspecified major version), pick gl4es.
-        // Krypton keeps its own name: it takes this same Metal ANGLE path, and its
-        // GLES/EGL handles go to libng_gl4es after the preload (krypton_prepare).
-        if (!isKrypton) renderer = @ RENDERER_NAME_GL4ES;
+        renderer = @ RENDERER_NAME_GL4ES;
         setenv("AMETHYST_RENDERER", renderer.UTF8String, 1);
         // GL4ES uses the private Metal ANGLE pair. libEGL_angle_metal is built
         // with ANGLE_CUSTOM_DISPATCH_LIBRARY=libGLESv2_angle_metal.dylib, so it
@@ -406,9 +399,7 @@ int pojavInitOpenGL() {
         // dlsym interposer), because libgl4es also links the shared Vulkan
         // framework pair and RTLD_NEXT could hand out that context-less copy.
         NSString *frameworks = NSBundle.mainBundle.privateFrameworksPath;
-        // Krypton (NG-GL4ES) is linked against the Metal pair only: krypton_prepare
-        // takes the Metal GLES/EGL handles, so it never follows the setting.
-        NSString *angleBackend = isKrypton ? @"metal" : PLAngleBackend();
+        NSString *angleBackend = PLAngleBackend();
         if ([angleBackend isEqualToString:@"vulkan"]) {
             NSLog(@"[EGLBridge] GL4ES + ANGLE Vulkan (ES 3.2, via MoltenVK)");
             // ANGLE's Vulkan build: MoltenVK ICD + loader must be ready before
@@ -443,10 +434,9 @@ int pojavInitOpenGL() {
             if (![NSFileManager.defaultManager fileExistsAtPath:metalGles]) {
                 metalGles = [frameworks stringByAppendingPathComponent:@"libGLESv2_angle_metal"];
             }
-            ngGlesHandle = egl_checked_dlopen(metalGles, "GL4ES ANGLE GLES (metal)");
+            egl_checked_dlopen(metalGles, "GL4ES ANGLE GLES (metal)");
             void *metalEgl = egl_checked_dlopen([frameworks stringByAppendingPathComponent:@"libEGL_angle_metal"],
                                "GL4ES ANGLE EGL (metal)");
-            ngEglHandle = metalEgl;
             // libgl4es's constructor (initialize_gl4es -> GetHardwareExtensions)
             // runs inside the renderer preload below, before gl_init() ever
             // reaches dlsym_EGL(). That function builds its own EGL pbuffer
@@ -660,8 +650,7 @@ int pojavInitOpenGL() {
         [renderer isEqualToString:@ RENDERER_NAME_TGLMT] ||
         !mesaEGLSelected) {
         NSLog(@"[EGLBridge] Preloading renderer library: @rpath/%@", renderer);
-        void *preloaded = dlopen([NSString stringWithFormat:@"@rpath/%@", renderer].UTF8String, RTLD_GLOBAL);
-        if (isKrypton) krypton_prepare(preloaded, ngGlesHandle, ngEglHandle);
+        dlopen([NSString stringWithFormat:@"@rpath/%@", renderer].UTF8String, RTLD_GLOBAL);
     } else {
         NSLog(@"[EGLBridge] Skipping renderer preload (Mesa EGL mode)");
     }

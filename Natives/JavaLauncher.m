@@ -958,13 +958,14 @@ int launchJVMWithArgs(NSString *username, id launchTarget, int width, int height
         NSLog(@"[JavaLauncher] Experimental Metal renderer '%@' is disabled; falling back to auto (set WITCH_ENABLE_METAL_RENDERERS=1 to enable)", renderer);
         renderer = @"auto";
     }
+    // Krypton (libng_gl4es) was removed. A profile or setting that still names it
+    // falls back to auto instead of loading a library that is no longer shipped.
+    if ([renderer isEqualToString:@"libng_gl4es.dylib"]) {
+        NSLog(@"[JavaLauncher] Krypton renderer was removed; falling back to auto");
+        renderer = @"auto";
+    }
     NSLog(@"[JavaLauncher] RENDERER is set to %@\n", renderer);
     setenv("AMETHYST_RENDERER", renderer.UTF8String, 1);
-    // Krypton (NG-GL4ES) reports GL 3.1 unless LIBGL_GL is set. Ask for 4.0;
-    // overwrite=0 keeps a LIBGL_GL value the environment already provides.
-    if ([renderer isEqualToString:@ RENDERER_NAME_KRYPTON]) {
-        setenv("LIBGL_GL", "40", 0);
-    }
     // MC 26.x graphics-API forcing policy (video.graphics_backend_forcing pref).
     // Values match `--graphicsBackend` semantics: vulkan|opengl force that API,
     // "none" appends nothing so MC honors its own in-game "Graphics Backend"
