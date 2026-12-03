@@ -45,7 +45,62 @@
 @property (nonatomic) BOOL quickPanelOpen;
 @end
 
+// "What's new" sheet. Shown once per WitchChangelogID on the first launch that has it.
+static NSString *const WitchChangelogID = @"0.0.6-beta2";
+static NSString *const WitchChangelogSeenKey = @"witch.changelog_seen";
+
+@interface WitchChangelogViewController : UIViewController
+@end
+
+@implementation WitchChangelogViewController
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = localize(@"changelog.title", nil);
+    self.view.backgroundColor = [UIColor systemBackgroundColor];
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(dismissChangelog)];
+
+    UITextView *text = [[UITextView alloc] initWithFrame:CGRectZero];
+    text.translatesAutoresizingMaskIntoConstraints = NO;
+    text.editable = NO;
+    text.alwaysBounceVertical = YES;
+    text.backgroundColor = [UIColor clearColor];
+    text.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+    text.textColor = [UIColor labelColor];
+    text.textContainerInset = UIEdgeInsetsMake(16, 16, 16, 16);
+    text.text = localize(@"changelog.body", nil);
+    [self.view addSubview:text];
+    [NSLayoutConstraint activateConstraints:@[
+        [text.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor],
+        [text.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+        [text.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [text.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+    ]];
+}
+
+- (void)dismissChangelog {
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+@end
+
 @implementation AmethystRootViewController
+
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    [self showChangelogIfNeeded];
+}
+
+- (void)showChangelogIfNeeded {
+    NSString *seen = getPrefObject(WitchChangelogSeenKey);
+    if ([seen isKindOfClass:[NSString class]] && [seen isEqualToString:WitchChangelogID]) return;
+    // Another modal (for example the update sheet) is up: try again on the next appearance.
+    if (self.presentedViewController) return;
+    setPrefObject(WitchChangelogSeenKey, WitchChangelogID);
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:[[WitchChangelogViewController alloc] init]];
+    nav.modalPresentationStyle = UIModalPresentationPageSheet;
+    [self presentViewController:nav animated:YES completion:nil];
+}
 
 - (void)viewDidLoad {
     [super viewDidLoad];

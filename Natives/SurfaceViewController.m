@@ -1,5 +1,6 @@
 #import "BackupManager.h"
 #import <AVFoundation/AVFoundation.h>
+#import <QuartzCore/QuartzCore.h>
 #import <GameController/GameController.h>
 #import <objc/runtime.h>
 
@@ -127,7 +128,7 @@ static GameSurfaceView* pojavWindow;
     shouldTriggerClick, shouldTriggerHaptic, slideableHotbar, toggleHidden;
 
 @property(nonatomic) BOOL enableMouseGestures, enableHotbarGestures;
-@property(nonatomic) BOOL enableHoldGesture, enableDoubleTapOffhand;
+@property(nonatomic) BOOL enableHoldGesture, enableDoubleTapOffhand, enableShowTaps;
 @property(nonatomic) UIToolbar *keyboardToolbar;
 
 @property(nonatomic) UIImpactFeedbackGenerator *lightHaptic;
@@ -666,6 +667,7 @@ static GameSurfaceView* pojavWindow;
     self.enableHotbarGestures = getPrefBool(@"control.gesture_hotbar");
     self.enableHoldGesture = getPrefBool(@"control.gesture_hold");
     self.enableDoubleTapOffhand = getPrefBool(@"control.doubletap_offhand");
+    self.enableShowTaps = getPrefBool(@"control.show_taps");
     self.shouldTriggerHaptic = !getPrefBool(@"control.disable_haptics");
 
     self.scrollPanGesture.enabled = self.enableMouseGestures;
@@ -1695,12 +1697,45 @@ static NSTimer* staleTouchSweepTimer = nil;
     }];
 }
 
+// Show taps (control.show_taps): a ring at each new touch that fades out.
+- (void)showTapAt:(CGPoint)point {
+    const CGFloat diameter = 44;
+    CAShapeLayer *ring = [CAShapeLayer layer];
+    ring.frame = CGRectMake(point.x - diameter / 2, point.y - diameter / 2, diameter, diameter);
+    ring.path = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(0, 0, diameter, diameter)].CGPath;
+    ring.fillColor = [UIColor colorWithWhite:1 alpha:0.2].CGColor;
+    ring.strokeColor = [UIColor colorWithWhite:1 alpha:0.9].CGColor;
+    ring.lineWidth = 2;
+    [self.touchView.layer addSublayer:ring];
+
+    CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
+    fade.fromValue = @1.0;
+    fade.toValue = @0.0;
+    CABasicAnimation *grow = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
+    grow.fromValue = @0.5;
+    grow.toValue = @1.2;
+    CAAnimationGroup *group = [CAAnimationGroup animation];
+    group.animations = @[fade, grow];
+    group.duration = 0.4;
+    group.removedOnCompletion = YES;
+    [ring addAnimation:group forKey:@"tap"];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [ring removeFromSuperlayer];
+    });
+}
+
 // Equals to Android ACTION_DOWN
 - (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event
 {
     [super touchesBegan:touches withEvent:event];
     [self ensureTouchControllerSweepTimer];
     [self sendTouchControllerStaleUps];
+    if (self.enableShowTaps) {
+        for (UITouch *touch in touches) {
+            if (touch.type == UITouchTypeIndirectPointer) continue;
+            [self showTapAt:[touch locationInView:self.touchView]];
+        }
+    }
     int i = 0;
     for (UITouch *touch in touches) {
         if (touch.type == UITouchTypeIndirectPointer) {

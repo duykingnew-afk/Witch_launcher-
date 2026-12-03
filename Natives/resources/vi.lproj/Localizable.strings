@@ -303,6 +303,10 @@
 "preference.title.gesture_hotbar" = "Cử Chỉ Hotbar";
 "preference.title.gesture_hold" = "Chạm để đặt, giữ để đập khối";
 "preference.title.doubletap_offhand" = "Nhấn đôi hotbar để đổi tay trái (F)";
+"preference.title.show_taps" = "Hiển thị lần chạm";
+"profiles.toggle_all" = "Bật/tắt tất cả";
+"changelog.title" = "Có gì mới";
+"changelog.body" = "Witch Launcher 0.0.6 | Beta 2\n\nĐã thêm:\n• SFPEW-Alpha (SimpleFPEWrapper)\n• Nút bật/tắt tất cả các mod ở bảng profile setting\n• Hiển thị lần chạm (Show taps)\n• Bảng chấp nhận Privacy policy và Terms of service\n• Intro và changelog\n• Tự động cuộn ngang cho những chữ dài\n\nCập nhật:\n• MobileGL\n• Cài đặt joystick: di chuyển camera và đặt nút\n\nSửa giao diện:\n• Bảng cài đặt nút\n• Các widget\n• Tab game\n• Bảng tài khoản\n• Lỗi reset giao diện\n• Notch/Dynamic Island che nội dung\n• Màn hình chờ\n\nSửa lỗi lõi:\n• Crash khi dùng tính năng đóng gói modpack của launcher\n• Hotbar không phản hồi\n• Zink crash trên Minecraft 26.3\n\nSửa mod:\n• Essential mod\n• Meteor Client";
 "preference.title.keyboard_editing_toolbar" = "Thanh tiện ích bàn phím Apple";
 "preference.title.keyboard_input_mode" = "Ngôn ngữ bàn phím ngoài";
 "preference.keyboard_input_mode.auto" = "Theo bố cục bàn phím";

@@ -85,6 +85,7 @@
             @"gesture_hotbar": @YES,
             @"gesture_hold": @YES,
             @"doubletap_offhand": @YES,
+            @"show_taps": @NO,
             @"keyboard_editing_toolbar": @NO,
             // Language of the hardware keyboard: "auto" follows the layout the
             // system reports, "vi" always applies the Vietnamese (Telex) rules

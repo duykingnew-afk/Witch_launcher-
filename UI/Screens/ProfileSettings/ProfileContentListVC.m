@@ -216,7 +216,9 @@ typedef NS_ENUM(NSInteger, ProfileListFilter) {
     UIBarButtonItem *flex = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil];
     UIBarButtonItem *updateAll = [[UIBarButtonItem alloc] initWithTitle:@"Update all" style:UIBarButtonItemStylePlain target:self action:@selector(updateAllTapped)];
     updateAll.image = [UIImage systemImageNamed:@"arrow.triangle.2.circlepath"];
-    _bottomBar.items = @[importItem, flex, browseItem, flex, updateAll];
+    UIBarButtonItem *toggleAll = [[UIBarButtonItem alloc] initWithTitle:localize(@"profiles.toggle_all", nil) style:UIBarButtonItemStylePlain target:self action:@selector(toggleAllTapped)];
+    toggleAll.image = [UIImage systemImageNamed:@"switch.2"];
+    _bottomBar.items = @[importItem, flex, browseItem, flex, toggleAll, flex, updateAll];
 }
 
 - (void)onTheme {
@@ -506,6 +508,41 @@ typedef NS_ENUM(NSInteger, ProfileListFilter) {
     }
     // setEnabled posts InstalledModsDidChangeNotification (reason "enabled")
     // -> onExternalChange skips the heavy reload and just re-applies the filter.
+}
+
+- (void)toggleAllTapped {
+    [HapticManager.shared play:HapticTypeLight];
+    NSMutableArray *items = [NSMutableArray array];
+    if (_manifestItems) [items addObjectsFromArray:_manifestItems];
+    if (_orphanItems) [items addObjectsFromArray:_orphanItems];
+
+    // If anything is on, switch everything off. If everything is off, switch everything on.
+    BOOL anyOn = NO;
+    for (NSDictionary *item in items) {
+        NSString *fn = item[@"filename"];
+        if (![fn isKindOfClass:[NSString class]] || fn.length == 0) continue;
+        if ([[InstalledModsManager shared] isEnabledForFilename:fn category:self.category profile:self.profile]) {
+            anyOn = YES;
+            break;
+        }
+    }
+    BOOL target = !anyOn;
+    NSUInteger failed = 0;
+    for (NSDictionary *item in items) {
+        NSString *fn = item[@"filename"];
+        if (![fn isKindOfClass:[NSString class]] || fn.length == 0) continue;
+        BOOL current = [[InstalledModsManager shared] isEnabledForFilename:fn category:self.category profile:self.profile];
+        if (current == target) continue;
+        NSString *base = [[InstalledModsManager shared] baseNameForFilename:fn];
+        if (![[InstalledModsManager shared] setEnabled:target forFilename:base category:self.category profile:self.profile]) {
+            failed++;
+        }
+    }
+    [self applyFilter];
+    if (failed > 0) {
+        [ErrorPresenter showError:localize(@"Error", nil)
+                          message:[NSString stringWithFormat:@"%lu item(s) could not be changed.", (unsigned long)failed]];
+    }
 }
 
 #pragma mark - Import / share / rename / delete / browse

@@ -434,6 +434,10 @@
 "preference.title.gesture_hotbar" = "Hotbar gestures";
 "preference.title.gesture_hold" = "Tap to place, hold to break blocks";
 "preference.title.doubletap_offhand" = "Double-tap hotbar to swap offhand (F)";
+"preference.title.show_taps" = "Show taps";
+"profiles.toggle_all" = "Toggle all";
+"changelog.title" = "What's new";
+"changelog.body" = "Witch Launcher 0.0.6 | Beta 2\n\nAdded:\n• SFPEW-Alpha (SimpleFPEWrapper)\n• Toggle all mods button in profile settings\n• Show taps\n• Privacy Policy and Terms of Service acceptance screen\n• Intro and changelog\n• Automatic horizontal scrolling for long text\n\nUpdated:\n• MobileGL\n• Joystick settings: move the camera and set buttons\n\nUI fixes:\n• Controls settings panel\n• Widgets\n• Game tab\n• Account panel\n• Reset UI bug\n• Notch / Dynamic Island overlap\n• Splash screen\n\nCore fixes:\n• Crash when using the launcher's modpack export feature\n• Hotbar not responding\n• Zink crash on Minecraft 26.3\n\nMod fixes:\n• Essential mod\n• Meteor Client";
 "preference.title.keyboard_editing_toolbar" = "Apple keyboard editing toolbar";
 "preference.title.keyboard_input_mode" = "Hardware keyboard language";
 "preference.keyboard_input_mode.auto" = "Follow keyboard layout";
