@@ -351,7 +351,7 @@
 "preference.title.debug_auto_correction" = "Tự động sửa";
 "preference.detail.debug_auto_correction" = "Cho phép tự động sửa khi nhập văn bản trong game.";
 "preference.title.debug_render_log" = "Ghi nhật kí lỗi Render";
-"preference.detail.debug_render_log" = "Khi BẬT, toàn bộ nhật kí lỗi của Render sẽ được ghi lại (LTW + chẩn đoán EGL). Mặc định theo nhánh build: BẬT với bản beta, TẮT với nhánh khác. TẮT để tắt hoàn toàn, tránh gây giới hạn cho CPU/GPU khi render dòng log.";
+"preference.detail.debug_render_log" = "Khi BẬT, nhật kí lỗi Render được ghi lại (LTW + chẩn đoán EGL) và mỗi lệnh vẽ bị theo dõi, làm giảm FPS. Mặc định TẮT trên mọi bản build. Chỉ bật khi cần gỡ lỗi render.";
 "preference.title.debug_mem_sample_log" = "Nhật kí đo bộ nhớ";
 "preference.detail.debug_mem_sample_log" = "Khi BẬT, mức dùng bộ nhớ được ghi mỗi 5 giây để chẩn đoán Jetsam. Mặc định theo nhánh build: BẬT với bản beta, TẮT với nhánh khác. TẮT để tắt hoàn toàn mọi log đo bộ nhớ.";
 "preference.title.debug_hide_home_indicator" = "Ẩn thanh home";

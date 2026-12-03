@@ -281,7 +281,10 @@
             @"debug_hide_home_indicator": @NO,
             @"debug_ipad_ui": @(realUIIdiom == UIUserInterfaceIdiomPad),
             @"debug_auto_correction": @YES,
-            @"debug_render_log": @(WitchFeatureDefaultEnabled(@"logs")),
+            // Per-draw render trace: every draw call is written to a trace ring and
+            // strict GL error checks are on. That costs frame rate, so it is OFF on
+            // every build, beta included. Turn it on only to debug a render bug.
+            @"debug_render_log": @NO,
             // The sampler wakes every 2 s and calls malloc_zone_statistics, which can
             // contend with the game's allocations. Off by default on every build
             // (also beta and development); enable it in Developer settings when needed.
@@ -448,10 +451,18 @@
             ![branch isEqualToString:internal[@"branch_defaults_branch"]]) {
             BOOL logs = WitchFeatureDefaultEnabled(@"logs");
             pref[@"general"][@"debug_logging"] = @(logs);
-            pref[@"debug"][@"debug_render_log"] = @(logs);
+            pref[@"debug"][@"debug_render_log"] = @NO;
             // Not tied to the branch: the sampler stays off unless the user turns it on.
             if (!pref[@"debug"][@"mem_sample_log"]) pref[@"debug"][@"mem_sample_log"] = @NO;
             internal[@"branch_defaults_branch"] = branch;
+        }
+        // One-time migration: installs that already stored debug_render_log = ON
+        // (beta builds used to default it ON) switch it OFF once. A later manual
+        // ON sticks, because this marker is then set.
+        if ([internal isKindOfClass:NSMutableDictionary.class] &&
+            ![internal[@"render_log_default_off_v1"] boolValue]) {
+            pref[@"debug"][@"debug_render_log"] = @NO;
+            internal[@"render_log_default_off_v1"] = @YES;
         }
     }
 

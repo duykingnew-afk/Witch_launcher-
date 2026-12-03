@@ -6,9 +6,10 @@ static NSDictionary<NSString *, NSArray<NSString *> *> *WitchFeatureBranchDefaul
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         defaults = @{
-            // Log options: general.debug_logging, debug.debug_render_log and
-            // debug.mem_sample_log default ON for local development builds
-            // and beta builds, OFF on main (and every other branch).
+            // general.debug_logging defaults ON for local development builds and
+            // beta builds, OFF on main (and every other branch). The render trace
+            // (debug.debug_render_log) and mem sampler are OFF on every build;
+            // see PLPreferences.m.
             @"logs": @[@"beta"],
         };
     });
