@@ -1413,6 +1413,14 @@ static void diag_dump_gl_state(int swapCount) {
           colorMask[0], colorMask[1], colorMask[2], colorMask[3]);
 }
 
+// The probe buffers start as {0xAB, 0xCD, 0xEF, 0x12}. glReadPixels leaves them
+// untouched when it cannot write (for example INVALID_FRAMEBUFFER_OPERATION), so
+// that pattern means "no data", not a colour.
+static NSString *ReadbackStatus(const unsigned char px[4]) {
+    if (px[0] == 0xAB && px[1] == 0xCD && px[2] == 0xEF && px[3] == 0x12) return @"NOT WRITTEN";
+    return @"ok";
+}
+
 static void diag_read_pixels(EGLint w, EGLint h) {
     if (w <= 0 || h <= 0) {
         // Window surfaces report 0x0 before tglHostAttachMetalLayer /
@@ -1445,8 +1453,8 @@ static void diag_read_pixels(EGLint w, EGLint h) {
             const int y = (int)((long long)(h - 1) * r / (rows - 1));
             unsigned char px[4] = { 0xAB, 0xCD, 0xEF, 0x12 };
             readPixels(x, y, 1, 1, 0x1908 /*GL_RGBA*/, 0x1401 /*GL_UNSIGNED_BYTE*/, px);
-            NSLog(@"EGLBridge: [readback @%d,%d] R=%u G=%u B=%u A=%u err=0x%x",
-                  x, y, px[0], px[1], px[2], px[3], getError ? getError() : 0);
+            NSLog(@"EGLBridge: [readback @%d,%d] %@ R=%u G=%u B=%u A=%u err=0x%x",
+                  x, y, ReadbackStatus(px), px[0], px[1], px[2], px[3], getError ? getError() : 0);
         }
     }
     typedef void (*glBindFramebufferFn)(unsigned int, unsigned int);
@@ -1478,8 +1486,8 @@ static void diag_read_pixels(EGLint w, EGLint h) {
                 unsigned char px2[4] = { 0xAB, 0xCD, 0xEF, 0x12 };
                 bindFB(0x8CA8 /*GL_READ_FRAMEBUFFER*/, (unsigned int)probeTargets[t]);
                 readPixels(probeX[p], probeY[p], 1, 1, 0x1908 /*GL_RGBA*/, 0x1401 /*GL_UNSIGNED_BYTE*/, px2);
-                NSLog(@"EGLBridge: [readback-%s @%d,%d] R=%u G=%u B=%u A=%u err=0x%x",
-                      probeTags[t], probeX[p], probeY[p], px2[0], px2[1], px2[2], px2[3],
+                NSLog(@"EGLBridge: [readback-%s @%d,%d] %@ R=%u G=%u B=%u A=%u err=0x%x",
+                      probeTags[t], probeX[p], probeY[p], ReadbackStatus(px2), px2[0], px2[1], px2[2], px2[3],
                       getError ? getError() : 0);
             }
         }

@@ -25,6 +25,9 @@
 "notice.mobileglues_backend.title" = "Backend MobileGlues chưa hoạt động";
 "notice.mobileglues_backend.message" = "Hiện chỉ ANGLE Vulkan hoạt động — backend đang chọn vẫn đang lỗi. Chuyển về ANGLE Vulkan và thoát khỏi game?";
 "notice.mobileglues_backend.revert" = "Chuyển về ANGLE Vulkan & thoát";
+"notice.mobileglues_fsr1.title" = "FSR 1.0 chưa hoạt động với MobileGlues";
+"notice.mobileglues_fsr1.message" = "Hiện FSR 1.0 làm hình MobileGlues bị sai. Tắt FSR 1.0 và thoát khỏi game?";
+"notice.mobileglues_fsr1.revert" = "Tắt FSR 1.0 & thoát";
 "notice.action.continue" = "Vẫn chạy";
 
 "notice.profile_renderer_shadow.title" = "Renderer của profile đang đè lên renderer global";
@@ -1261,7 +1264,8 @@
 "preference.title.mg_fsr1_setting-0" = "Tắt";
 "preference.title.mg_fsr1_setting-1" = "Siêu chất lượng";
 "preference.title.mg_fsr1_setting-2" = "chất lượng";
-"preference.title.mg_fsr1_setting-3" = "Hiệu suất";
+"preference.title.mg_fsr1_setting-3" = "Cân bằng";
+"preference.title.mg_fsr1_setting-4" = "Hiệu suất";
 "preference.title.renderer.release.mg" = "MobileGlues";
 "preference.title.renderer.release.ltw" = "LTW";
 "preference.title.renderer.debug.tglmt" = "TGLMT (Metal) - xuất OpenGL 4.6 Core qua Metal, A11+";

@@ -288,7 +288,7 @@ static BOOL isPercentPrefKey(NSString *key) {
             @{@"type": @"picker", @"label": localize(@"preference.title.multidraw_mode", nil), @"key": @"mobileglues.multidraw_mode", @"options": @[@"0", @"1", @"2", @"3"], @"default": @"0"},
             @{@"type": @"switch", @"label": localize(@"preference.title.angle_depth_clear_fix_mode", nil), @"key": @"mobileglues.angle_depth_clear_fix_mode"},
             @{@"type": @"picker", @"label": localize(@"preference.title.custom_gl_version", nil), @"key": @"mobileglues.custom_gl_version", @"options": glVersions, @"default": @"0"},
-            @{@"type": @"picker", @"label": localize(@"preference.title.fsr1_setting", nil), @"key": @"mobileglues.fsr1_setting", @"options": @[@"0", @"1", @"2", @"3", @"4", @"5"], @"default": @"0"},
+            @{@"type": @"picker", @"label": localize(@"preference.title.fsr1_setting", nil), @"key": @"mobileglues.fsr1_setting", @"options": @[@"0", @"1", @"2", @"3", @"4"], @"default": @"0"},
             header(@"settings.group.fsr"),
             @{@"type": @"picker", @"label": localize(@"preference.title.fsr3_upscaler", nil), @"key": @"fsr3.upscaler", @"default": @"0", @"options": @[
                 @{@"key": @"0", @"name": localize(@"preference.title.fsr3_upscaler.off", nil)},

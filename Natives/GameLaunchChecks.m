@@ -65,6 +65,28 @@
     };
     [checks addObject:mgBackend];
 
+    // FSR 1.0 upscaling is wrong on the MobileGlues path: the game renders at the
+    // full surface size, the upscale target is larger than the surface, and the
+    // final blit copies that target onto the surface, so the picture comes out
+    // zoomed and cropped. Offer to switch FSR 1.0 back off; only meaningful when
+    // the MobileGlues renderer is selected.
+    GameLaunchCheck *mgFsr1 = [GameLaunchCheck new];
+    mgFsr1.checkID = @"mobileglues.fsr1";
+    mgFsr1.title = localize(@"notice.mobileglues_fsr1.title", nil);
+    mgFsr1.message = localize(@"notice.mobileglues_fsr1.message", nil);
+    mgFsr1.revertButtonTitle = localize(@"notice.mobileglues_fsr1.revert", nil);
+    mgFsr1.continueButtonTitle = localize(@"notice.action.continue", nil);
+    mgFsr1.isAffected = ^BOOL {
+        NSString *renderer = [PLProfiles resolveKeyForCurrentProfile:@"renderer"];
+        if (![renderer isEqualToString:@ RENDERER_NAME_MOBILEGLUES]) return NO;
+        return [getPrefObject(@"mobileglues.fsr1_setting") intValue] != 0;
+    };
+    mgFsr1.revert = ^{
+        setPrefObject(@"mobileglues.fsr1_setting", @"0");
+        UIKit_returnToSplitView();
+    };
+    [checks addObject:mgFsr1];
+
     // The profile's own `renderer` is resolved by PLProfiles BEFORE the global
     // Settings value, so a profile that carries an old renderer (e.g.
     // libMoltenVK.dylib) silently overrides whatever the user picks in

@@ -25,6 +25,9 @@
 "notice.mobileglues_backend.title" = "MobileGlues backend not working";
 "notice.mobileglues_backend.message" = "Only ANGLE Vulkan works right now — the selected backend is still broken. Revert to ANGLE Vulkan and exit?";
 "notice.mobileglues_backend.revert" = "Revert to ANGLE Vulkan & exit";
+"notice.mobileglues_fsr1.title" = "FSR 1.0 not working with MobileGlues";
+"notice.mobileglues_fsr1.message" = "FSR 1.0 upscaling gives a wrong picture with MobileGlues right now. Turn FSR 1.0 off and exit?";
+"notice.mobileglues_fsr1.revert" = "Turn FSR 1.0 off & exit";
 "notice.action.continue" = "Run anyway";
 
 "notice.profile_renderer_shadow.title" = "Profile overrides the global renderer";
@@ -304,7 +307,8 @@
 "preference.title.mg_fsr1_setting-0" = "Off";
 "preference.title.mg_fsr1_setting-1" = "Ultra Quality";
 "preference.title.mg_fsr1_setting-2" = "Quality";
-"preference.title.mg_fsr1_setting-3" = "Performance";
+"preference.title.mg_fsr1_setting-3" = "Balanced";
+"preference.title.mg_fsr1_setting-4" = "Performance";
 
 "preference.title.renderer" = "Renderer";
 "preference.title.antialiasing" = "Anti-aliasing";
