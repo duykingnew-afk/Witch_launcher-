@@ -660,12 +660,17 @@ JNIEXPORT jstring JNICALL Java_org_lwjgl_glfw_CallbackBridge_nativeClipboard(JNI
     return UIKit_accessClipboard(env, action, copySrc);
 }
 
+static void aasdl_syncMousePositionSoon(void);
+
 JNIEXPORT void JNICALL Java_org_lwjgl_glfw_CallbackBridge_nativeSetGrabbing(JNIEnv* env, jclass clazz, jboolean grabbing, jfloat xset, jfloat yset) {
     isGrabbing = grabbing;
 
     dispatch_async(dispatch_get_main_queue(), ^{
         SurfaceViewController *vc = ((SurfaceViewController *)UIWindow.mainWindow.rootViewController);
         [vc updateGrabState];
+        if (!grabbing) {
+            aasdl_syncMousePositionSoon();
+        }
     });
 }
 
@@ -1080,6 +1085,8 @@ void AASDL_NoteWindow(uint32_t windowID, int w, int h) {
     aasdl_winH = h;
     if (isUp && !wasUp) {
         NSLog(@"[SDLInject] SDL window up: id=%u %dx%d previous=%u", windowID, w, h, previousWindowID);
+        cursorX = windowWidth > 0 ? windowWidth / 2.0 : w / 2.0;
+        cursorY = windowHeight > 0 ? windowHeight / 2.0 : h / 2.0;
         /* Pure-SDL sessions (MC 26.x / RenderPearl, no GLFW callbacks) never
          * run glfwPollEvents(), the only caller of
          * CallbackBridge.nativeSetInputReady(true), and the GL-only
@@ -1104,6 +1111,9 @@ void AASDL_NoteWindow(uint32_t windowID, int w, int h) {
     NSLog(@"[SDLInject] SDL window metrics: sdl=%dx%d physical=%dx%d window=%dx%d guiScale=%d res=%.2f",
           aasdl_winW, aasdl_winH, physicalWidth, physicalHeight, windowWidth, windowHeight,
           guiScale, resolutionScale);
+    if (isUp) {
+        aasdl_syncMousePositionSoon();
+    }
 }
 
 /*
@@ -1215,6 +1225,27 @@ static void aasdl_pushMouseMotion(float x, float y, float xrel, float yrel, uint
      * screen drag only turned the camera a little). */
     m->xrel = xrel; m->yrel = yrel;
     aasdl_PushEvent(&ev);
+}
+
+static void aasdl_syncMousePosition(void) {
+    if (!aasdl_available() || aasdl_windowID() == 0 || isGrabbing) return;
+    float mx, my;
+    if ((cursorX == 0.0 && cursorY == 0.0) || !aasdl_coords(cursorX, cursorY, &mx, &my)) {
+        mx = (float) aasdl_winW * 0.5f;
+        my = (float) aasdl_winH * 0.5f;
+        if (mx < 1.0f || my < 1.0f) return;
+    }
+    aasdl_pushMouseMotion(mx, my, 0.0f, 0.0f, aasdl_buttons);
+}
+
+static void aasdl_syncMousePositionSoon(void) {
+    aasdl_syncMousePosition();
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 120 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        aasdl_syncMousePosition();
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 350 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        aasdl_syncMousePosition();
+    });
 }
 
 static void aasdl_pushMouseButton(int button, bool down, float x, float y) {
