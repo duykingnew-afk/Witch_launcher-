@@ -209,7 +209,7 @@ static GameSurfaceView* pojavWindow;
 
     [self updateSavedResolution];
 
-    self.rootView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, self.view.frame.size.width + 30.0, self.view.frame.size.height)];
+    self.rootView = [[UIView alloc] initWithFrame:self.view.frame];
     [self.view addSubview:self.rootView];
 
     self.ctrlView = [[ControlLayout alloc] initWithFrame:getSafeArea(self.view.frame)];
@@ -822,16 +822,18 @@ static GameSurfaceView* pojavWindow;
         self.surfaceView.frame = self.surfaceView.superview.frame;
     }
 
-    // Witch patch: with the FidelityFX upscaler the swapchain has to be as
-    // big as the drawable (the physical screen), because the game renders
-    // into its own smaller render target and the upscaler writes the
-    // upscaled frame into the swapchain. With the drawable at the
-    // resolution scale instead, iOS would magnify the whole frame with a
-    // nearest filter (blocky) and the HUD would be blown up with it.
-    // The agent forces VulkanGpuSurface.configure() to the drawable size,
-    // so the drawable and the swapchain always match.
+    // Every layer-derived backend sizes its drawable from
+    // bounds x contentsScale (ANGLE: GL4ES/TinyANGLE/LTW/MobileGlues; TGLES;
+    // TGLMT's fallback), so contentsScale IS the render scale. It must
+    // follow the game framebuffer (windowWidth/Height = physical x reso,
+    // below): the game draws windowWidth x windowHeight and Core Animation
+    // stretches that drawable over the full-screen layer. With the full
+    // screen scale the drawable stays physical while the game only fills
+    // the smaller framebuffer area, leaving black borders around the frame
+    // when video.resolution < 100%. FSR is the exception: its agent forces
+    // the swapchain to the drawable size, so that path needs a
+    // physical-size drawable.
     CGFloat surfaceScale = fsrUpscalerActive() ? 1.0f : resolutionScale;
-
     self.surfaceView.layer.contentsScale = self.screenScale * surfaceScale;
 
     physicalWidth = roundf(self.surfaceView.frame.size.width * self.screenScale);
@@ -846,6 +848,19 @@ static GameSurfaceView* pojavWindow;
     if ((windowHeight % 2) != 0) {
         --windowHeight;
     }
+
+    // contentsScale changes alone never trigger layoutSubviews (the frame
+    // assignment above is a no-op when the size is unchanged), so the
+    // drawable and the size-tracking backends would keep the old scale —
+    // the window itself then shrinks/crops with video.resolution instead of
+    // only the render resolution changing. Sync them here, exactly as a
+    // rotation (bounds change) does. NOTE: sync AFTER the new
+    // windowWidth/windowHeight are computed above — TGLMT's target resize
+    // follows the game framebuffer size, so syncing first would resize it
+    // to the stale size and leave the render smaller than the screen
+    // (black border on reso change / stretched image on rotation).
+    [self.surfaceView syncLayerSize];
+
     CallbackBridge_nativeSendScreenSize(windowWidth, windowHeight);
 }
 
@@ -886,7 +901,11 @@ static GameSurfaceView* pojavWindow;
 
     // Update cursor position
     if (isGrabbing == JNI_TRUE) {
-        CGFloat screenScale = self.surfaceView.layer.contentsScale;
+        // Grab-mode cursor positions are physical device pixels (the input
+        // bridge scales them down to the game framebuffer while grabbing).
+        // layer.contentsScale is the render scale, not the screen scale, so
+        // it must not be used here once video.resolution < 100%.
+        CGFloat screenScale = self.screenScale;
         CallbackBridge_nativeSendCursorPos(ACTION_DOWN, lastVirtualMousePoint.x * screenScale, lastVirtualMousePoint.y * screenScale);
         virtualMouseFrame.origin.x = self.view.frame.size.width / 2;
         virtualMouseFrame.origin.y = self.view.frame.size.height / 2;
@@ -1015,7 +1034,7 @@ static GameSurfaceView* pojavWindow;
 - (void)viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator
 {
     [coordinator animateAlongsideTransition:^(id<UIViewControllerTransitionCoordinatorContext>  _Nonnull context) {
-        self.rootView.bounds = CGRectMake(0, 0, size.width + 30.0, size.height);
+        self.rootView.frame = CGRectMake(0, 0, size.width, size.height);
 
         CGRect frame = self.view.frame;
         frame.size = size;

@@ -816,6 +816,8 @@
 "settings.group.dev_server" = "Máy chủ gỡ lỗi";
 "preference.title.moltenvk_version" = "Phiên bản MoltenVK";
 "preference.title.angle_backend" = "Backend ANGLE";
+"preference.title.angle_backend.metal" = "ANGLE Metal";
+"preference.title.angle_backend.vulkan" = "ANGLE Vulkan";
 "preference.title.mobileglues_backend" = "Backend MobileGlues";
 "preference.title.zink_mesa_version" = "Phiên bản Mesa";
 "preference.title.ltw_angle_backend" = "Backend ANGLE LTW";
@@ -1500,6 +1502,17 @@
 "Advanced: edit %@ in the app folder to disable a plugin manually." = "Nâng cao: sửa %@ trong thư mục ứng dụng để tắt thủ công nếu plugin gặp lỗi.";
 
 "Available Plugins" = "Plugin có sẵn";
+
+"Publisher" = "Nhà phát hành";
+"Trusted publisher" = "Nhà phát hành đáng tin";
+"Unknown publisher" = "Nhà phát hành chưa biết";
+"Published build" = "Bản đã phát hành";
+"Matches the package on GitHub (%@)" = "Khớp với gói trên GitHub (%@)";
+"Differs from the package on GitHub (%@)" = "Khác với gói trên GitHub (%@)";
+"No published package for this plugin" = "Chưa có gói nào được phát hành cho plugin này";
+"Matches the package that was published (%@)" = "Khớp với gói đã phát hành (%@)";
+"Pinned by the plugin catalog" = "Được ghim bởi danh mục plugin";
+"Unknown. The registry does not know it. Install only if you trust the author." = "Chưa biết. Registry không biết plugin này. Chỉ cài nếu bạn tin tác giả.";
 
 "Sandbox rehearsal" = "Buổi tập trong sandbox";
 "Sandbox rehearsal:" = "Buổi tập trong sandbox:";
