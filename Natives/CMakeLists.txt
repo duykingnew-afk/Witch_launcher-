@@ -53,6 +53,9 @@ include_directories(
    "../UI/Screens/JITMemory"
    "../UI/Screens/ProfileSettings"
    "../UI/Screens/AI"
+   "../UI/Screens/Legal"
+   "../UI/Screens/Changelog"
+   "../UI/Screens/Intro"
   "installer/modpack"
 )
 
@@ -318,6 +321,7 @@ add_executable(Witch
   SceneDelegate.m
   SceneExternalDelegate.m
   SurfaceViewController.m
+  TapIndicatorView.m
   SurfaceViewController+HangDetect.m
   SurfaceViewController+LaunchSplash.m
   LaunchSplashView.m
@@ -330,9 +334,11 @@ add_executable(Witch
   SurfaceViewController+Widget.m
   TrackedTextField.m
   system_monitor.m
+  frame_timing.c
 egl_bridge.m
     ZinkConfig.m
     MobileGLConfig.m
+    SimpleFPEConfig.m
     TGLMTConfig.m
     input_bridge_v3.m
     ios_uikit_bridge.m
@@ -371,6 +377,7 @@ egl_bridge.m
     ../UI/Common/AmethystProjectCell.m
     ../UI/Common/UIView+LiquidGlass.m
     ../UI/Common/AmethystBlurView.m
+    ../UI/Common/UILabel+AmethystMarquee.m
     ../UI/Common/LinearProgressView.m
    ../UI/Common/BlurredDialog.m
    ../UI/Common/AppErrorDialog.m
@@ -402,6 +409,10 @@ egl_bridge.m
    ../UI/Managers/WitchJITCoordinator.m
    ../UI/Managers/WitchVPNHelper.m
    ../UI/Screens/JITMemory/WitchJITSettingsViewController.m
+   ../UI/Screens/Legal/WitchLegalService.m
+   ../UI/Screens/Legal/WitchLegalViewController.m
+   ../UI/Screens/Changelog/WitchChangelogService.m
+   ../UI/Screens/Intro/WitchIntroViewController.m
     ../UI/Screens/MainMenu/MainMenuViewController.m
      WitchAIService.m
      WitchLogReporter.m

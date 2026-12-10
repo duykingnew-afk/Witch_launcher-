@@ -11,6 +11,7 @@
 #import "WitchJITCoordinator.h"
 #import "BackupScheduler.h"
 #import "PEButtons/PEButtons.h"
+#import "WitchLegalService.h"
 
 // SurfaceViewController
 extern dispatch_group_t fatalExitGroup;
@@ -24,6 +25,7 @@ extern dispatch_group_t fatalExitGroup;
     // Install the custom-font swizzle before any UIKit view is constructed so
     // every UIFont created by the launcher respects the user font.
     [FontManager install];
+    [WitchLegalService.shared prefetchIfNeeded];
     [BackupScheduler registerTasks];
     [WitchPluginManager.shared reload];
     [WitchPluginRuntime.shared loadEnabledPlugins];

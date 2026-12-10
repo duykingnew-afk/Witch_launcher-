@@ -32,6 +32,7 @@
 #import "touchcontroller_launcher.h"
 #import "CursorManager.h"
 #import "CursorTypeManager.h"
+#import "TapIndicatorView.h"
 
 #include "glfw_keycodes.h"
 #include "utils.h"
@@ -114,6 +115,8 @@ static GameSurfaceView* pojavWindow;
 
 @property(nonatomic) UILongPressGestureRecognizer* longPressGesture, *longPressTwoGesture;
 @property(nonatomic) UITapGestureRecognizer *tapGesture, *doubleTapGesture;
+@property(nonatomic) TapIndicatorView *tapIndicatorView;
+@property(nonatomic) TapObserverGestureRecognizer *tapObserverGesture;
 
 @property(nonatomic) id mouseConnectCallback, mouseDisconnectCallback;
 @property(nonatomic) id controllerConnectCallback, controllerDisconnectCallback;
@@ -237,6 +240,7 @@ static GameSurfaceView* pojavWindow;
 
     [self.rootView addSubview:self.touchView];
     [self.rootView addSubview:self.ctrlView];
+    [self installTapIndicator];
 
     [self performSelector:@selector(setupCategory_Navigation)];
 
@@ -445,6 +449,22 @@ static GameSurfaceView* pojavWindow;
     [self launchMinecraft];
 }
 
+- (void)installTapIndicator {
+    if (self.tapIndicatorView) return;
+    self.rootView.multipleTouchEnabled = YES;
+    TapIndicatorView *overlay = [[TapIndicatorView alloc] initWithFrame:self.rootView.bounds];
+    overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    overlay.styleIdentifier = getPrefObject(@"control.show_taps_style");
+    [self.rootView addSubview:overlay];
+    self.tapIndicatorView = overlay;
+
+    TapObserverGestureRecognizer *observer =
+        [[TapObserverGestureRecognizer alloc] initWithTarget:nil action:nil];
+    observer.overlay = overlay;
+    [self.rootView addGestureRecognizer:observer];
+    self.tapObserverGesture = observer;
+}
+
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
     if (self.surfaceView.superview == nil) return;
@@ -479,6 +499,11 @@ static GameSurfaceView* pojavWindow;
         [staleTouchSweepTimer invalidate];
         staleTouchSweepTimer = nil;
     }
+    [self.tapIndicatorView endAllTouches];
+    [self.tapIndicatorView removeFromSuperview];
+    [self.tapObserverGesture.view removeGestureRecognizer:self.tapObserverGesture];
+    self.tapIndicatorView = nil;
+    self.tapObserverGesture = nil;
     [self performSelector:@selector(widgetStopTimer)];
 
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
@@ -669,6 +694,7 @@ static GameSurfaceView* pojavWindow;
     self.enableDoubleTapOffhand = getPrefBool(@"control.doubletap_offhand");
     self.enableShowTaps = getPrefBool(@"control.show_taps");
     self.shouldTriggerHaptic = !getPrefBool(@"control.disable_haptics");
+    NSLog(@"[Hotbar] gestures=%d slideable=%d", self.enableHotbarGestures, self.slideableHotbar);
 
     self.scrollPanGesture.enabled = self.enableMouseGestures;
     self.doubleTapGesture.enabled = self.enableHotbarGestures;
@@ -842,6 +868,11 @@ static GameSurfaceView* pojavWindow;
     physicalHeight = roundf(self.surfaceView.frame.size.height * self.screenScale);
     windowWidth = roundf(physicalWidth * resolutionScale);
     windowHeight = roundf(physicalHeight * resolutionScale);
+    /* The hotbar hit test maps the touch points (surfaceView space) to the
+     * game's GUI units, so it needs the surface size in points. SDL3 sessions
+     * report it via AASDL_NoteWindow, GLFW sessions never do. */
+    AASDL_NoteViewSize((int)lroundf(self.surfaceView.frame.size.width),
+                       (int)lroundf(self.surfaceView.frame.size.height));
     lastSurfaceSize = self.surfaceView.superview.bounds.size;
     // Resolution should not be odd
     if ((windowWidth % 2) != 0) {
@@ -1190,6 +1221,7 @@ static GameSurfaceView* pojavWindow;
              * visibly slot 1) produced no key at all. */
             if (slot != -1 && (event == ACTION_DOWN || currentHotbarSlot != slot)) {
                 currentHotbarSlot = slot;
+                NSLog(@"[Hotbar] key slot=%d event=%d", slot, event);
                 CallbackBridge_nativeSendKey(slot, 0, 1, 0);
                 CallbackBridge_nativeSendKey(slot, 0, 0, 0);
                 return;
@@ -1365,6 +1397,7 @@ static GameSurfaceView* pojavWindow;
         } else if (!self.slideableHotbar) {
             /* Slideable hotbars already select on the initial ACTION_DOWN;
              * only the non-slideable path needs the tap recognizer. */
+            NSLog(@"[Hotbar] tap key slot=%d", currentHotbarSlot);
             CallbackBridge_nativeSendKey(currentHotbarSlot, 0, 1, 0);
             CallbackBridge_nativeSendKey(currentHotbarSlot, 0, 0, 0);
         }
@@ -1697,45 +1730,12 @@ static NSTimer* staleTouchSweepTimer = nil;
     }];
 }
 
-// Show taps (control.show_taps): a ring at each new touch that fades out.
-- (void)showTapAt:(CGPoint)point {
-    const CGFloat diameter = 44;
-    CAShapeLayer *ring = [CAShapeLayer layer];
-    ring.frame = CGRectMake(point.x - diameter / 2, point.y - diameter / 2, diameter, diameter);
-    ring.path = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(0, 0, diameter, diameter)].CGPath;
-    ring.fillColor = [UIColor colorWithWhite:1 alpha:0.2].CGColor;
-    ring.strokeColor = [UIColor colorWithWhite:1 alpha:0.9].CGColor;
-    ring.lineWidth = 2;
-    [self.touchView.layer addSublayer:ring];
-
-    CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
-    fade.fromValue = @1.0;
-    fade.toValue = @0.0;
-    CABasicAnimation *grow = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
-    grow.fromValue = @0.5;
-    grow.toValue = @1.2;
-    CAAnimationGroup *group = [CAAnimationGroup animation];
-    group.animations = @[fade, grow];
-    group.duration = 0.4;
-    group.removedOnCompletion = YES;
-    [ring addAnimation:group forKey:@"tap"];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [ring removeFromSuperlayer];
-    });
-}
-
 // Equals to Android ACTION_DOWN
 - (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event
 {
     [super touchesBegan:touches withEvent:event];
     [self ensureTouchControllerSweepTimer];
     [self sendTouchControllerStaleUps];
-    if (self.enableShowTaps) {
-        for (UITouch *touch in touches) {
-            if (touch.type == UITouchTypeIndirectPointer) continue;
-            [self showTapAt:[touch locationInView:self.touchView]];
-        }
-    }
     int i = 0;
     for (UITouch *touch in touches) {
         if (touch.type == UITouchTypeIndirectPointer) {

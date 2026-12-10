@@ -47,6 +47,24 @@
     return info != nil && info.count > 0;
 }
 
+- (BOOL)dependencyNeedsDownload:(NSDictionary *)dep replacedFilename:(NSString **)replacedFilename {
+    if (replacedFilename) *replacedFilename = nil;
+    if (![dep isKindOfClass:[NSDictionary class]]) return NO;
+    NSString *depPid = dep[@"project_id"];
+    if (![depPid isKindOfClass:[NSString class]] || depPid.length == 0) return NO;
+    NSDictionary *installed = [[InstalledModsManager shared] infoForProjectId:depPid category:InstalledItemCategoryMod];
+    if (installed.count == 0) return YES;                 // not installed yet
+    if (![dep[@"pinned"] boolValue]) return NO;           // installed, and the mod pins no version: keep it
+    NSString *wanted = [dep[@"version"] isKindOfClass:[NSString class]] ? dep[@"version"] : @"";
+    NSString *have = [installed[@"version_number"] isKindOfClass:[NSString class]] ? installed[@"version_number"] : @"";
+    if (wanted.length == 0 || [have isEqualToString:wanted]) return NO;   // the installed copy is the pinned one
+    // The mod pins another version: download the pinned one, then delete the old file so the
+    // loader never sees two copies of the same mod.
+    NSString *oldFile = [installed[@"filename"] isKindOfClass:[NSString class]] ? installed[@"filename"] : @"";
+    if (replacedFilename && oldFile.length > 0) *replacedFilename = oldFile;
+    return YES;
+}
+
 - (void)resolveDependenciesForProjectId:(NSString *)projectId
                                  source:(NSString *)source
                           targetVersion:(NSString *)mcVersion
@@ -141,8 +159,11 @@
                 continue;
             }
             
-            // Check if already installed
-            if ([self isProjectInstalled:depProjectId category:InstalledItemCategoryMod]) {
+            // An installed dependency only needs a look when this mod pins a version.
+            // Without a pin, any installed copy is accepted, as before.
+            NSString *pinnedVersionId = [dep[@"version_id"] isKindOfClass:[NSString class]] ? dep[@"version_id"] : nil;
+            BOOL alreadyInstalled = [self isProjectInstalled:depProjectId category:InstalledItemCategoryMod];
+            if (alreadyInstalled && pinnedVersionId.length == 0) {
                 completed++;
                 if (completed == requiredDeps.count && completion) completion(allResolved, firstError);
                 continue;
@@ -163,16 +184,34 @@
                         return;
                     }
                     
+                    // Prefer the exact version this mod pins (version_id), when the project lists it.
                     NSDictionary *bestDepVer = nil;
-                    for (NSDictionary *dv in depVersions) {
-                        BOOL vm = mcVersion.length == 0 || [dv[@"game_versions"] containsObject:mcVersion];
-                        BOOL lm = loader.length == 0 || [dv[@"loaders"] containsObject:loader];
-                        if (vm && lm) {
-                            bestDepVer = dv;
-                            break;
+                    if (pinnedVersionId.length > 0) {
+                        for (NSDictionary *dv in depVersions) {
+                            if ([dv[@"id"] isEqualToString:pinnedVersionId]) {
+                                bestDepVer = dv;
+                                break;
+                            }
                         }
                     }
-                    if (!bestDepVer) bestDepVer = depVersions.firstObject;
+                    BOOL pinnedFound = (bestDepVer != nil);
+                    if (alreadyInstalled && !pinnedFound) {
+                        // Installed, and the pinned version is not listed: keep the installed copy.
+                        completed++;
+                        if (completed == requiredDeps.count && completion) completion(allResolved, firstError);
+                        return;
+                    }
+                    if (!bestDepVer) {
+                        for (NSDictionary *dv in depVersions) {
+                            BOOL vm = mcVersion.length == 0 || [dv[@"game_versions"] containsObject:mcVersion];
+                            BOOL lm = loader.length == 0 || [dv[@"loaders"] containsObject:loader];
+                            if (vm && lm) {
+                                bestDepVer = dv;
+                                break;
+                            }
+                        }
+                        if (!bestDepVer) bestDepVer = depVersions.firstObject;
+                    }
                     
                     // Recursively resolve sub-dependencies
                     [weakSelf resolveDependenciesForProjectId:depProjectId source:@"modrinth" targetVersion:mcVersion targetLoader:loader completion:^(NSArray<NSDictionary *> *subDeps, NSError *subError) {
@@ -191,6 +230,8 @@
                             @"loaders": bestDepVer[@"loaders"] ?: @[],
                             @"source": @"modrinth",
                             @"category": InstalledItemCategoryMod,
+                            @"pinned": @(pinnedFound),
+                            @"version_id": bestDepVer[@"id"] ?: @"",
                         }];
                         
                         completed++;

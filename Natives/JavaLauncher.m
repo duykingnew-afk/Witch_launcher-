@@ -23,6 +23,7 @@
 #include "config.h"
 #include "ZinkConfig.h"
 #include "MobileGLConfig.h"
+#include "SimpleFPEConfig.h"
 #include "TGLMTConfig.h"
 #include "MemSampler.h"
 
@@ -371,6 +372,11 @@ void init_loadMobileGLConfig() {
     [MobileGLConfig applyEnvironmentFromPreferences];
     NSLog(@"[JavaLauncher] MobileGL config applied");
     NSLog(@"[MobileGL] %@", [MobileGLConfig activeConfigSummary]);
+
+    // The wrapper translates fixed-function GL on top of MobileGL. It is
+    // optional and needs iOS 16.3+ (std::format float support in libc++).
+    [SimpleFPEConfig applyEnvironmentFromPreferences];
+    NSLog(@"[SimpleFPE] %@", [SimpleFPEConfig activeConfigSummary]);
 }
 
 void init_loadTGLMTConfig() {
@@ -1272,6 +1278,16 @@ int launchJVMWithArgs(NSString *username, id launchTarget, int width, int height
     // native transport off, so it falls back to plain NIO - which is what
     // Minecraft uses on every non-Linux platform anyway.
     margv[++margc] = "-Dio.netty.transport.noNative=true";
+    // Essential world hosting prefers its QUIC transport whenever both peers
+    // advertise support through the ICE ufrag flag. Its QUIC backend is a
+    // host-native library (libnetty_quiche_osx_aarch_64 on this platform);
+    // on iOS the dyld bypass can only load it through the anonymous-mapping
+    // fallback, and the join then hangs forever on "Joining world..." right
+    // after "Using QUIC because both parties support it." in the log.
+    // Essential reads this property into IceManager.SUPPORTS_QUIC; disabling
+    // it makes both sides negotiate PseudoTCP (plain ice4j/UDP) instead,
+    // which is pure Java and works on iOS.
+    margv[++margc] = "-Dessential.sps.quic=false";
     // Voxy sizes its geometry SSBO from GL_MAX_SHADER_STORAGE_BLOCK_SIZE by
     // rounding up to the next power of two and then doubling it. MobileGL
     // advertises at most 512MB, so Voxy asks for 1GB even though Metal's
@@ -1323,8 +1339,16 @@ int launchJVMWithArgs(NSString *username, id launchTarget, int width, int height
             // MobileGL exports GL functions via its own EGL implementation.
             // LWJGL must load libMobileGL.dylib directly so its GL function
             // pointers resolve from the library that owns the current context.
-            openglLibName = RENDERER_NAME_MOBILEGL;
-            NSLog(@"[JavaLauncher] opengl.libname → %s (MobileGL native)", openglLibName);
+            // When SimpleFPEWrapper is enabled, LWJGL loads the wrapper
+            // instead; it forwards EGL to SFPEW_EGL (the same libMobileGL)
+            // and translates fixed-function GL before calling into it.
+            if ([SimpleFPEConfig isEnabledForCurrentProfile]) {
+                openglLibName = RENDERER_NAME_SIMPLEFPE;
+                NSLog(@"[JavaLauncher] opengl.libname → %s (SimpleFPEWrapper over MobileGL)", openglLibName);
+            } else {
+                openglLibName = RENDERER_NAME_MOBILEGL;
+                NSLog(@"[JavaLauncher] opengl.libname → %s (MobileGL native)", openglLibName);
+            }
         } else if (strcmp(glLibName, RENDERER_NAME_TGLMT) == 0) {
             // TGLMT exports plain C gl* (701 symbols) + TGLMT_* window API.
             // LWJGL loads it directly; context/swap chạy qua tglmt_bridge

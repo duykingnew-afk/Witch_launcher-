@@ -13,3 +13,6 @@
 [submodule "examples/plugins/pe-buttons"]
 	path = examples/plugins/pe-buttons
 	url = https://github.com/Ynnyny/witch-pe-buttons.git
+[submodule "Natives/external/SimpleFPEWrapper"]
+	path = Natives/external/SimpleFPEWrapper
+	url = https://github.com/MobileGL-Dev/SimpleFPEWrapper.git

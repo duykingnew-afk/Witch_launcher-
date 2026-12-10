@@ -9,9 +9,14 @@ OUTPUTDIR   := $(SOURCEDIR)/artifacts
 WORKINGDIR  := $(SOURCEDIR)/Natives/build
 DETECTPLAT  := $(shell uname -s)
 DETECTARCH  := $(shell uname -m)
-VERSION     := $(shell plutil -extract CFBundleShortVersionString raw -o - Natives/Info.plist 2>/dev/null || echo "1.0")
+VERSION     ?= $(shell plutil -extract CFBundleShortVersionString raw -o - Natives/Info.plist 2>/dev/null || echo "1.0")
+BUILD_NUMBER ?= $(shell echo "$(VERSION)" | sed -nE 's/.*-dev-build[.-]([0-9]+)$$/\1/p')
+ifeq ($(strip $(BUILD_NUMBER)),)
+BUILD_NUMBER := $(VERSION)
+endif
 BRANCH      := $(shell git branch --show-current 2>/dev/null || echo "unknown")
 COMMIT      := $(shell git rev-parse --short HEAD 2>/dev/null || echo "unknown")
+APPLY_VERSION := python3 $(SOURCEDIR)/scripts/ci/apply_version.py
 PLATFORM    ?= 2
 
 # Release vs Debug
@@ -213,7 +218,7 @@ $(error You need to install JDK 8)
 endif
 
 ifeq ($(IOS),0)
-ifeq ($(filter 1.8.0,$(shell $(BOOTJDK)/javac -version &> javaver.txt && cat javaver.txt | cut -b 7-11 && rm -rf javaver.txt)),)
+ifeq ($(filter 1.8.0,$(shell $(BOOTJDK)/javac -version 2>&1 | cut -b 7-11)),)
 $(error You need to install JDK 8)
 endif
 endif
@@ -251,19 +256,98 @@ ifndef SDKPATH
 $(error You need to specify SDKPATH to the path of iPhoneOS.sdk. The SDK version should be 14.0 or newer.)
 endif
 
-all: clean lwgjl native dep_moltenvk dep_mesa_zink dep_angle java jre assets payload package dsym
+DASHBOARD       ?= 1
+DASH_JOBS       ?= $(JOBS)
+DASH_INNER_JOBS ?= auto
+DASH_TARGETS    ?= package dsym
+DASH_HEAVY      ?= 0
+PYTHON          ?= python3
+JAVA_JOBS       ?= 2
+MAKE_CMD        := $(MAKE)
+
+PAYLOAD_DEPS      := native dep_mg spvc dep_mobilegl dep_simplefpe dep_tgles dep_tglmt dep_metalbridge lwgjl java jre assets jit-helper
+DASH_PAYLOAD_DEPS := $(PAYLOAD_DEPS) dep_moltenvk dep_mesa_zink dep_angle
+
+ifeq ($(DASHBOARD_SKIP_DEPS),1)
+all:
+	@echo 'error: all is orchestrated by scripts/build_dashboard.py' >&2; exit 1
+else
+all:
+	@$(PYTHON) $(SOURCEDIR)/scripts/build_dashboard.py --jobs $(DASH_JOBS) --inner-jobs $(DASH_INNER_JOBS) --log-dir $(WORKINGDIR)/logs $(if $(filter 0,$(DASHBOARD)),--plain,) $(DASH_TARGETS)
+endif
+
+dash: all
+
+# Local development build: read the base version from origin/beta and number
+# it with the local counter in .dev-build-local. The counter resets when the
+# GitHub base version changes; no tags or commits are pushed.
+dev:
+	@set -e; \
+	eval "$$(python3 $(SOURCEDIR)/scripts/ci/version.py --mode local --shell)"; \
+	echo "Witch dev build: $$APP_VERSION (build $$BUILD_NUMBER)"; \
+	$(MAKE_CMD) all VERSION="$$APP_VERSION" BUILD_NUMBER="$$BUILD_NUMBER"
+
+rebuild: clean
+	@$(MAKE_CMD) all
+
+graph:
+	@printf '%s\n' \
+		'dep_angle:' \
+		'dep_mesa_zink:' \
+		'dep_moltenvk:' \
+		'dep_kkosmic:' \
+		'dep_moltenvk12: dep_moltenvk' \
+		'lwgjl:' \
+		'jre-fetch:' \
+		'dep_mg:' \
+		'spvc: dep_mg' \
+		'dep_simplefpe:' \
+		'dep_tgles:' \
+		'dep_tglmt:' \
+		'dep_metalbridge:' \
+		'$(if $(filter 1,$(DASH_HEAVY)),dep_mobilegl: dep_moltenvk,dep_mobilegl:)' \
+		'native: dep_mg' \
+		'java: lwgjl' \
+		'jre: native jre-fetch' \
+		'logos:' \
+		'assets: logos' \
+		'jit-helper: native' \
+		'payload: $(if $(filter 1,$(DASH_HEAVY)),$(DASH_PAYLOAD_DEPS),$(PAYLOAD_DEPS))' \
+		'dsym: payload' \
+		'package: payload dsym' \
+		'verify-jres: jre-fetch' \
+		'deploy: payload'
+
+ifneq ($(DASHBOARD_SKIP_DEPS),1)
+native: dep_mg
+spvc: dep_mg
+java: lwgjl
+jre: native jre-fetch
+assets: logos
+jit-helper: native
+payload: $(PAYLOAD_DEPS)
+dsym: payload
+package: payload dsym
+endif
 
 help:
 	echo 'Makefile to compile Witch'
 	echo ''
 	echo 'Usage:'
-	echo '    make                                Makes everything under all'
+	echo '    make                                Parallel dashboard build (package + dsym)'
+	echo '    make all                            Same as make'
+	echo '    make dash                           Same as make all'
+	echo '    make dev                            Build with a local dev-build version'
+	echo '    make rebuild                        Clean, then parallel dashboard build'
+	echo '    make graph                          Print the dashboard dependency graph'
 	echo '    make help                           Displays this message'
-	echo '    make all                            Builds the entire app'
 	echo '    make native                         Builds the native app'
 	echo '    make java                           Builds the Java app'
 	echo '    make lwgjl                          Builds LWGJL 3.3.3 and 3.4.1 from source'
-	echo '    make jre                            Downloads/unpacks the iOS JREs'
+	echo '    make jre                            Builds/copies the iOS JREs into the app'
+	echo '    make jre-fetch                      Builds/downloads and patches the iOS JREs'
+	echo '    make jre-download                   Same as jre-fetch with JRE_BUILD_MODE=download'
+	echo '    make verify-jres                    Validates the bundled JREs'
 	echo '    make assets                         Compiles Assets.xcassets'
 	echo '    make payload                        Makes Payload/Witch.app'
 	echo '    make package                        Builds ipa of Witch'
@@ -271,6 +355,17 @@ help:
 	echo '    make dsym                           Generate debug symbol files'
 	echo '    make clean                          Cleans build directories'
 	echo '    make check                          Dump all variables for checking'
+	echo ''
+	echo 'Build options:'
+	echo '    JRE_BUILD_MODE=download             Fetch prebuilt iOS JREs instead of building OpenJDK'
+	echo ''
+	echo 'Dashboard options:'
+	echo '    DASH_JOBS=<n>                       Concurrent build jobs (default: CPU count)'
+	echo '    DASH_INNER_JOBS=<n|auto>            Threads per job (default: auto)'
+	echo '    DASH_TARGETS="<targets>"            Targets to build (default: package dsym)'
+	echo '    DASH_HEAVY=1                        Also build ANGLE/Mesa/MoltenVK for payload'
+	echo '    DASHBOARD=0                         Plain log output instead of the TUI'
+	echo '    make dash DASH_JOBS=4 DASH_TARGETS="native java"'
 
 check:
 	$(foreach v, \
@@ -279,7 +374,7 @@ check:
 		$(info $(shell printf "%-20s" "$(v)") = $(value $(v)))) \
 	)
 
-native: dep_mg
+native:
 	echo '[Witch v$(VERSION)] native - start'
 	mkdir -p $(WORKINGDIR)
 	cd $(WORKINGDIR) && cmake \
@@ -303,7 +398,7 @@ native: dep_mg
 	-rm -f $(WORKINGDIR)/libawt_headless.dylib
 	echo '[Witch v$(VERSION)] native - end'
 
-java: lwgjl
+java:
 	echo '[Witch v$(VERSION)] java - start'
 	# lwgjl must finish first: the java compile classpath includes
 	# libs/lwjgl{,36,41}/lwjgl.jar, and the lwgjl target writes those jars.
@@ -312,11 +407,11 @@ java: lwgjl
 	# parallelism low: running 10+ javac VMs concurrently with the parallel
 	# native/lwgjl/dep_mg jobs exhausts CI runner memory and crashes javac
 	# (SIGABRT in _platform_memmove).
-	$(MAKE) -C JavaApp -j2 BOOTJDK=$(BOOTJDK)
+	$(MAKE) -C JavaApp -j$(JAVA_JOBS) BOOTJDK=$(BOOTJDK)
 	echo '[Witch v$(VERSION)] java - end'
 
-jre: native
-	echo '[Witch v$(VERSION)] jre - start'
+jre-fetch:
+	echo '[Witch v$(VERSION)] jre-fetch - start'
 	mkdir -p $(SOURCEDIR)/depends
 	@if [ '$(JRE_BUILD_MODE)' = 'download' ]; then \
 		echo '[Witch] JRE_BUILD_MODE=download: fetching prebuilt packages'; \
@@ -388,7 +483,11 @@ jre: native
 			fi; \
 		fi; \
 	done; \
-	$(MAKE) -C $(SOURCEDIR) verify-jres || { echo "[jre] ERROR: JRE verification failed" >&2; exit 1; }; \
+	$(MAKE) -C $(SOURCEDIR) verify-jres || { echo "[jre] ERROR: JRE verification failed" >&2; exit 1; }
+	echo '[Witch v$(VERSION)] jre-fetch - end'
+
+jre:
+	echo '[Witch v$(VERSION)] jre - start'
 	$(call METHOD_DIRCHECK,$(OUTPUTDIR)/java_runtimes); \
 	cp -R $(POJAV_JRE8_DIR) $(OUTPUTDIR)/java_runtimes; \
 	cp -R $(POJAV_JRE17_DIR) $(OUTPUTDIR)/java_runtimes; \
@@ -488,6 +587,14 @@ dep_mobilegl:
 		cp "$(SOURCEDIR)/Natives/resources/Frameworks/libMobileGL.dylib" "$(WORKINGDIR)/libMobileGL.dylib"; \
 	else \
 		echo '[Witch] Building MobileGL from source (two-level namespace, no flat_namespace)'; \
+		if [ -e "$(SOURCEDIR)/Natives/external/MobileGL/.git" ] && [ -f "$(SOURCEDIR)/patches/MobileGL-upstream-ios.patch" ]; then \
+			if git -C "$(SOURCEDIR)/Natives/external/MobileGL" apply --reverse --check "$(SOURCEDIR)/patches/MobileGL-upstream-ios.patch" >/dev/null 2>&1; then \
+				echo '[Witch] MobileGL iOS patch already applied'; \
+			else \
+				git -C "$(SOURCEDIR)/Natives/external/MobileGL" apply "$(SOURCEDIR)/patches/MobileGL-upstream-ios.patch" \
+					|| echo '[Witch] MobileGL iOS patch does not apply to this checkout - building it as-is'; \
+			fi; \
+		fi; \
 		mkdir -p $(WORKINGDIR)/mobilegl; \
 		cd $(WORKINGDIR)/mobilegl && cmake \
 			-DCMAKE_CROSSCOMPILING=true \
@@ -500,6 +607,8 @@ dep_mobilegl:
 			-DCMAKE_MAKE_PROGRAM=/usr/bin/make \
 			-DMOBILEGL_IOS=ON \
 			-DMOBILEGL_BACKEND_TYPE=DirectVulkan \
+			-DMOBILEGL_BUILD_DISAGGREGATED=OFF \
+			-DMOBILEGL_BUILD_DISAGGREGATED_INPROC=OFF \
 			-DMOBILEGL_BUILD_TEST=OFF \
 			-DMOBILEGL_BUILD_BENCHMARK=OFF \
 			-DMOBILEGL_VULKAN_LIBRARY="$(SOURCEDIR)/Natives/resources/Frameworks/libMoltenVK.dylib" \
@@ -512,8 +621,50 @@ dep_mobilegl:
 		cp $(WORKINGDIR)/libMobileGL.dylib $(SOURCEDIR)/Natives/resources/Frameworks/libMobileGL.dylib; \
 		install_name_tool -change @rpath/libMoltenVK.1.dylib @rpath/libMoltenVK.dylib $(WORKINGDIR)/libMobileGL.dylib; \
 		install_name_tool -change @rpath/libMoltenVK.1.dylib @rpath/libMoltenVK.dylib $(SOURCEDIR)/Natives/resources/Frameworks/libMobileGL.dylib; \
+		git -C "$(SOURCEDIR)/Natives/external/MobileGL" apply --reverse "$(SOURCEDIR)/patches/MobileGL-upstream-ios.patch" >/dev/null 2>&1 || true; \
 	fi
 	echo '[Witch v$(VERSION)] dep_mobilegl - end'
+
+# SimpleFPEWrapper translates Minecraft's fixed-function OpenGL (GL 1.x) into
+# GLES 3.x. It is loaded as the LWJGL OpenGL library (opengl.libname) and
+# talks to MobileGL through SFPEW_EGL. The Apple loader support is a local
+# patch (patches/SimpleFPEWrapper-loader-apple.patch): upstream only opens
+# backends on Linux/Windows. The dylib needs std::format's floating-point
+# std::to_chars, which iOS only ships from 16.3, so the binary is built with
+# that deployment target and the launcher only enables the wrapper on 16.3+.
+SFPEW_SRC := $(SOURCEDIR)/Natives/external/SimpleFPEWrapper
+dep_simplefpe:
+	echo '[Witch v$(VERSION)] dep_simplefpe - start'
+	mkdir -p "$(WORKINGDIR)"
+	@if [ -f "$(SFPEW_SRC)/CMakeLists.txt" ]; then \
+		if [ -e "$(SFPEW_SRC)/.git" ]; then \
+			if git -C "$(SFPEW_SRC)" apply --reverse --check "$(SOURCEDIR)/patches/SimpleFPEWrapper-loader-apple.patch" >/dev/null 2>&1; then \
+				echo '[Witch] SimpleFPEWrapper Apple loader patch already applied'; \
+			else \
+				git -C "$(SFPEW_SRC)" apply "$(SOURCEDIR)/patches/SimpleFPEWrapper-loader-apple.patch"; \
+			fi; \
+		fi; \
+		cmake -S "$(SFPEW_SRC)" -B "$(WORKINGDIR)/simplefpe" -G Ninja \
+			-DCMAKE_SYSTEM_NAME=iOS \
+			-DCMAKE_OSX_SYSROOT="$(SDKPATH)" \
+			-DCMAKE_OSX_ARCHITECTURES=arm64 \
+			-DCMAKE_OSX_DEPLOYMENT_TARGET=16.3 \
+			-DCMAKE_BUILD_TYPE=Release \
+			-DBUILD_TESTING=OFF \
+			-DSFPEW_LTO=OFF && \
+		cmake --build "$(WORKINGDIR)/simplefpe" -j$(JOBS) --target SimpleFPEWrapper && \
+		cp "$(WORKINGDIR)/simplefpe/libSimpleFPEWrapper.dylib" "$(WORKINGDIR)/libSimpleFPEWrapper.dylib" && \
+		cp "$(WORKINGDIR)/simplefpe/libSimpleFPEWrapper.dylib" "$(SOURCEDIR)/Natives/resources/Frameworks/libSimpleFPEWrapper.dylib"; \
+		if [ -e "$(SFPEW_SRC)/.git" ]; then \
+			git -C "$(SFPEW_SRC)" apply --reverse "$(SOURCEDIR)/patches/SimpleFPEWrapper-loader-apple.patch" >/dev/null 2>&1 || true; \
+		fi; \
+	else \
+		echo '[Witch] SimpleFPEWrapper source missing (submodule not checked out) - using vendored libSimpleFPEWrapper.dylib'; \
+		cp "$(SOURCEDIR)/Natives/resources/Frameworks/libSimpleFPEWrapper.dylib" "$(WORKINGDIR)/libSimpleFPEWrapper.dylib"; \
+	fi
+	test -f "$(WORKINGDIR)/libSimpleFPEWrapper.dylib" || \
+		{ echo 'ERROR: libSimpleFPEWrapper.dylib missing'; exit 1; }
+	echo '[Witch v$(VERSION)] dep_simplefpe - end'
 
 TGLES_SRC ?= /Volumes/project/TGLES
 TGLMT_SRC ?= /Volumes/project/TGLMT
@@ -747,9 +898,9 @@ dep_angle:
 	cd "$$ANGLE_SRC" && \
 	mkdir -p out/ios-vulkan-arm64 out/ios-metal-arm64 && \
 	"$$(pwd)/buildtools/mac/gn" gen out/ios-vulkan-arm64 --args='target_os="ios" target_cpu="arm64" target_environment="device" ios_deployment_target="16.0" is_debug=false is_official_build=true chrome_pgo_phase=0 ios_enable_code_signing=false is_component_build=false symbol_level=0 angle_standalone=true angle_build_tests=false angle_enable_vulkan=true angle_shared_libvulkan=true angle_use_custom_libvulkan=true angle_enable_metal=false angle_enable_gl=false angle_enable_null=false angle_enable_wgpu=false angle_enable_swiftshader=false angle_enable_essl=false angle_enable_glsl=true angle_egl_dispatch_library="libGLESv2_angle_vulkan" treat_warnings_as_errors=false use_custom_libcxx=true clang_base_path="//third_party/llvm-build/Release+Asserts" enable_rust=false use_system_xcode=true enable_rust_cxx=false angle_enable_perfetto=false' && \
-	"$$(pwd)/third_party/ninja/ninja" -C out/ios-vulkan-arm64 -j4 libEGL libGLESv2 && \
+	"$$(pwd)/third_party/ninja/ninja" -C out/ios-vulkan-arm64 -j$(JOBS) libEGL libGLESv2 && \
 	"$$(pwd)/buildtools/mac/gn" gen out/ios-metal-arm64 --args='target_os="ios" target_cpu="arm64" target_environment="device" ios_deployment_target="16.0" is_debug=false is_official_build=true chrome_pgo_phase=0 ios_enable_code_signing=false is_component_build=false symbol_level=0 angle_standalone=true angle_build_tests=false angle_enable_vulkan=false angle_enable_metal=true angle_enable_gl=false angle_enable_null=false angle_enable_wgpu=false angle_enable_swiftshader=false angle_enable_essl=false angle_enable_glsl=true treat_warnings_as_errors=false use_custom_libcxx=true clang_base_path="//third_party/llvm-build/Release+Asserts" enable_rust=false use_system_xcode=true metal_preferred_client="native" angle_egl_dispatch_library="libGLESv2_angle_metal.dylib" enable_rust_cxx=false angle_enable_perfetto=false' && \
-	"$$(pwd)/third_party/ninja/ninja" -C out/ios-metal-arm64 -j4 libEGL libGLESv2 && \
+	"$$(pwd)/third_party/ninja/ninja" -C out/ios-metal-arm64 -j$(JOBS) libEGL libGLESv2 && \
 	cp out/ios-vulkan-arm64/libEGL.framework/libEGL "$(SOURCEDIR)/Natives/resources/Frameworks/libEGL_angle_vulkan" && \
 	cp out/ios-vulkan-arm64/libGLESv2.framework/libGLESv2 "$(SOURCEDIR)/Natives/resources/Frameworks/libGLESv2_angle_vulkan" && \
 	cp out/ios-vulkan-arm64/libvulkan.dylib "$(SOURCEDIR)/Natives/resources/Frameworks/" && \
@@ -763,7 +914,7 @@ dep_angle:
 	install_name_tool -id @rpath/libGLESv2_angle_metal.dylib "$(SOURCEDIR)/Natives/resources/Frameworks/libGLESv2_angle_metal.dylib"
 	echo '[Witch v$(VERSION)] dep_angle - end'
 
-assets: logos
+assets:
 	echo '[Witch v$(VERSION)] assets - start'
 	@XCODE_DEV=$(shell xcode-select -p 2>/dev/null); \
 	if [ -n "$$XCODE_DEV" ] && [ -d "$$XCODE_DEV/Platforms/iPhoneOS.platform" ]; then \
@@ -832,7 +983,7 @@ lwgjl:
 	find "$$LWJGL41_DIR/bin/RELEASE" -name '*.jar' ! -name '*-natives-*' ! -name '*-sources.jar' -exec cp {} "$(SOURCEDIR)/JavaApp/libs/lwjgl41/" \; 2>/dev/null || true; \
 	echo '[Witch v$(VERSION)] lwgjl - end'
 
-jit-helper: native
+jit-helper:
 	echo '[Witch v$(VERSION)] jit-helper - start'
 	@if [ '$(PLATFORM)' != '2' ]; then \
 		echo 'Skipping Built-in StikJIT helper (iOS-only build)'; exit 0; \
@@ -854,12 +1005,13 @@ jit-helper: native
 	cp -R $(STIKJIT_XCFRAMEWORK)/ios-arm64/StikJIT.framework $(WORKINGDIR)/Witch.app/Frameworks/
 	echo '[Witch v$(VERSION)] jit-helper - end'
 
-payload: native dep_mg spvc dep_mobilegl dep_tgles dep_tglmt dep_metalbridge lwgjl java jre assets jit-helper
+payload:
 	echo '[Witch v$(VERSION)] payload - start'
 	rm -f $(WORKINGDIR)/Witch.app/*.png
 	$(call METHOD_DIRCHECK,$(WORKINGDIR)/Witch.app/libs)
 	$(call METHOD_DIRCHECK,$(WORKINGDIR)/Witch.app/libs_caciocavallo)
 	$(call METHOD_DIRCHECK,$(WORKINGDIR)/Witch.app/libs_caciocavallo17)
+	mkdir -p $(WORKINGDIR)/Witch.app/Base.lproj
 	cp -R $(SOURCEDIR)/Natives/resources/en.lproj/LaunchScreen.storyboardc $(WORKINGDIR)/Witch.app/Base.lproj/ || exit 1
 	cp -R $(SOURCEDIR)/Natives/resources/* $(WORKINGDIR)/Witch.app/ || exit 1
 	if [ '$(PLATFORM)' = '2' ]; then \
@@ -952,6 +1104,13 @@ payload: native dep_mg spvc dep_mobilegl dep_tgles dep_tglmt dep_metalbridge lwg
 	if [ '$(SLIMMED_ONLY)' != '1' ]; then \
 		cp -R $(OUTPUTDIR)/java_runtimes $(OUTPUTDIR)/Payload/Witch.app; \
 	fi
+	# Stamp the resolved version into the copied bundle before signing. The
+	# source Natives/Info.plist keeps the base semver; dev builds get the full
+	# X.Y.Z-dev-build.N string and a numeric CFBundleVersion.
+	$(APPLY_VERSION) --plist "$(OUTPUTDIR)/Payload/Witch.app/Info.plist" --version "$(VERSION)" --build "$(BUILD_NUMBER)" || exit 1
+	if [ -f "$(OUTPUTDIR)/Payload/Witch.app/PlugIns/WitchJITHelper.appex/Info.plist" ]; then \
+		$(APPLY_VERSION) --plist "$(OUTPUTDIR)/Payload/Witch.app/PlugIns/WitchJITHelper.appex/Info.plist" --version "$(VERSION)" --build "$(BUILD_NUMBER)" || exit 1; \
+	fi
 	python3 $(SOURCEDIR)/scripts/inject_oauth_schemes.py "$(OUTPUTDIR)/Payload/Witch.app/Info.plist" "$(WITCH_GOOGLE_DRIVE_CLIENT_ID)" "$(WITCH_DROPBOX_APP_KEY)" || exit 1
 	# Always run the platform retag FIRST before signing so CodeResources hashes stay intact.
 	$(call METHOD_MACHO_JRE,$(OUTPUTDIR)/Payload/Witch.app,$(call METHOD_CHANGE_PLAT,$(PLATFORM),$$file)); \
@@ -1025,7 +1184,7 @@ deploy:
 	fi
 	echo '[Witch v$(VERSION)] deploy - end'
 
-package: payload
+package:
 	echo '[Witch v$(VERSION)] package - start'
 	if [ '$(TEAMID)' != '-1' ] && [ '$(SIGNING_TEAMID)' != '-1' ] && [ -f '$(PROVISIONING)' ] && [ '$(DETECTPLAT)' = 'Darwin' ]; then \
 		printf '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0">\n<dict>\n	<key>application-identifier</key>\n	<string>$(TEAMID).org.angelauramc.amethyst</string>\n	<key>com.apple.developer.team-identifier</key>\n	<string>$(TEAMID)</string>\n	<key>get-task-allow</key>\n	<true/>\n	<key>keychain-access-groups</key>\n	<array>\n	<string>$(TEAMID).*</string>\n	<string>com.apple.token</string>\n	</array>\n</dict>\n</plist>' > entitlements.codesign.xml; \
@@ -1039,7 +1198,7 @@ package: payload
 	zip --symlinks -r $(OUTPUTDIR)/java_runtimes.zip java_runtimes; \
 	echo '[Witch v$(VERSION)] package - end'
 	
-dsym: payload
+dsym:
 	echo '[Witch v$(VERSION)] dsym - start'
 	dsymutil --arch arm64 $(OUTPUTDIR)/Payload/Witch.app/Witch; \
 	rm -rf $(OUTPUTDIR)/Witch.dSYM; \
@@ -1073,4 +1232,4 @@ clean:
 
 		
 
-.PHONY: all clean check native java jre lwgjl dep_mg dep_mobilegl dep_tgles dep_tglmt dep_metalbridge dep_moltenvk dep_moltenvk12 dep_mesa_zink dep_kkosmic dep_angle assets payload package dsym deploy help codesign
+.PHONY: all dash dev rebuild graph clean check native java jre jre-fetch jre-download verify-jres lwgjl spvc dep_mg dep_mobilegl dep_simplefpe dep_tgles dep_tglmt dep_metalbridge dep_moltenvk dep_moltenvk12 dep_mesa_zink dep_kkosmic dep_angle assets payload package dsym deploy help codesign

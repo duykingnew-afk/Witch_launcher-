@@ -90,6 +90,8 @@ extern NSString * const InstalledItemCategoryResourcePack;
 - (void)removeProjectId:(NSString *)projectId category:(NSString *)category;
 - (void)removeProjectId:(NSString *)projectId category:(NSString *)category profile:(NSDictionary *)profile;
 - (void)removeRecordForFilename:(NSString *)filename category:(NSString *)category;
+// Deletes a jar (and its disabled copy in the off/ folder) from a mods folder, e.g. an older copy being replaced.
+- (void)removeFileNamed:(NSString *)filename inDirectory:(NSString *)dir;
 - (void)updateFilename:(NSString *)newFilename forProjectId:(NSString *)projectId category:(NSString *)category;
 - (void)updateFilename:(NSString *)newFilename forProjectId:(NSString *)projectId category:(NSString *)category profile:(NSDictionary *)profile;
 
@@ -103,5 +105,18 @@ extern NSString * const InstalledItemCategoryResourcePack;
 - (BOOL)isEnabledForFilename:(NSString *)filename category:(NSString *)category profile:(NSDictionary *)profile;
 - (BOOL)setEnabled:(BOOL)enabled forFilename:(NSString *)filename category:(NSString *)category;
 - (BOOL)setEnabled:(BOOL)enabled forFilename:(NSString *)filename category:(NSString *)category profile:(NSDictionary *)profile;
+
+// Bulk on/off for every manifest item in a category. Moves only the files
+// whose state actually changes, posts one InstalledModsDidChangeNotification
+// when anything moved, and returns the number of files changed.
+- (NSInteger)setEnabledForAll:(BOOL)enabled category:(NSString *)category;
+- (NSInteger)setEnabledForAll:(BOOL)enabled category:(NSString *)category profile:(NSDictionary *)profile;
+
+// Bulk on/off for every file on disk in a category, including files imported
+// manually (not tracked in the manifest) and files currently in off/. Posts
+// one InstalledModsDidChangeNotification when anything moved, and returns the
+// number of files changed.
+- (NSInteger)setEnabledForAllFiles:(BOOL)enabled category:(NSString *)category;
+- (NSInteger)setEnabledForAllFiles:(BOOL)enabled category:(NSString *)category profile:(NSDictionary *)profile;
 
 @end

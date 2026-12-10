@@ -36,6 +36,7 @@ typedef NS_ENUM(NSInteger, ProfileListFilter) {
 @property (nonatomic) NSArray<NSDictionary *> *visibleItems;
 @property (nonatomic) NSArray<NSDictionary *> *checkResults;
 @property (nonatomic) BOOL checking;
+@property (nonatomic) BOOL pendingUpdateAllOutdated;
 @end
 
 @implementation ProfileContentListVC
@@ -214,11 +215,15 @@ typedef NS_ENUM(NSInteger, ProfileListFilter) {
     UIBarButtonItem *browseItem = [[UIBarButtonItem alloc] initWithTitle:@"Files" style:UIBarButtonItemStylePlain target:self action:@selector(browseTapped)];
     browseItem.image = [UIImage systemImageNamed:@"folder"];
     UIBarButtonItem *flex = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil];
+    UIBarButtonItem *enableAll = [[UIBarButtonItem alloc] initWithTitle:@"All on" style:UIBarButtonItemStylePlain target:self action:@selector(enableAllTapped)];
+    enableAll.image = [UIImage systemImageNamed:@"checkmark.circle"];
+    enableAll.accessibilityLabel = @"Enable all";
+    UIBarButtonItem *disableAll = [[UIBarButtonItem alloc] initWithTitle:@"All off" style:UIBarButtonItemStylePlain target:self action:@selector(disableAllTapped)];
+    disableAll.image = [UIImage systemImageNamed:@"xmark.circle"];
+    disableAll.accessibilityLabel = @"Disable all";
     UIBarButtonItem *updateAll = [[UIBarButtonItem alloc] initWithTitle:@"Update all" style:UIBarButtonItemStylePlain target:self action:@selector(updateAllTapped)];
     updateAll.image = [UIImage systemImageNamed:@"arrow.triangle.2.circlepath"];
-    UIBarButtonItem *toggleAll = [[UIBarButtonItem alloc] initWithTitle:localize(@"profiles.toggle_all", nil) style:UIBarButtonItemStylePlain target:self action:@selector(toggleAllTapped)];
-    toggleAll.image = [UIImage systemImageNamed:@"switch.2"];
-    _bottomBar.items = @[importItem, flex, browseItem, flex, toggleAll, flex, updateAll];
+    _bottomBar.items = @[importItem, flex, browseItem, flex, enableAll, disableAll, updateAll];
 }
 
 - (void)onTheme {
@@ -394,6 +399,10 @@ typedef NS_ENUM(NSInteger, ProfileListFilter) {
         [weakSelf.tableView.refreshControl endRefreshing];
         weakSelf.checkResults = results ?: @[];
         [weakSelf applyFilter];
+        if (weakSelf.pendingUpdateAllOutdated) {
+            weakSelf.pendingUpdateAllOutdated = NO;
+            [weakSelf updateAllTapped];
+        }
     }];
 }
 
@@ -510,39 +519,28 @@ typedef NS_ENUM(NSInteger, ProfileListFilter) {
     // -> onExternalChange skips the heavy reload and just re-applies the filter.
 }
 
-- (void)toggleAllTapped {
-    [HapticManager.shared play:HapticTypeLight];
-    NSMutableArray *items = [NSMutableArray array];
-    if (_manifestItems) [items addObjectsFromArray:_manifestItems];
-    if (_orphanItems) [items addObjectsFromArray:_orphanItems];
+- (void)enableAllTapped {
+    [self setEnabledForAllItems:YES];
+}
 
-    // If anything is on, switch everything off. If everything is off, switch everything on.
-    BOOL anyOn = NO;
-    for (NSDictionary *item in items) {
-        NSString *fn = item[@"filename"];
-        if (![fn isKindOfClass:[NSString class]] || fn.length == 0) continue;
-        if ([[InstalledModsManager shared] isEnabledForFilename:fn category:self.category profile:self.profile]) {
-            anyOn = YES;
-            break;
-        }
+- (void)disableAllTapped {
+    [self setEnabledForAllItems:NO];
+}
+
+- (void)setEnabledForAllItems:(BOOL)enabled {
+    if (_manifestItems.count + _orphanItems.count == 0) {
+        [ErrorPresenter showInfo:@"Nothing to toggle" message:@"No files in this tab."];
+        return;
     }
-    BOOL target = !anyOn;
-    NSUInteger failed = 0;
-    for (NSDictionary *item in items) {
-        NSString *fn = item[@"filename"];
-        if (![fn isKindOfClass:[NSString class]] || fn.length == 0) continue;
-        BOOL current = [[InstalledModsManager shared] isEnabledForFilename:fn category:self.category profile:self.profile];
-        if (current == target) continue;
-        NSString *base = [[InstalledModsManager shared] baseNameForFilename:fn];
-        if (![[InstalledModsManager shared] setEnabled:target forFilename:base category:self.category profile:self.profile]) {
-            failed++;
-        }
+    NSInteger changed = [[InstalledModsManager shared] setEnabledForAllFiles:enabled category:self.category profile:self.profile];
+    if (changed == 0) {
+        [ErrorPresenter showInfo:@"Nothing changed" message:enabled ? @"All files are already enabled." : @"All files are already disabled."];
+        return;
     }
-    [self applyFilter];
-    if (failed > 0) {
-        [ErrorPresenter showError:localize(@"Error", nil)
-                          message:[NSString stringWithFormat:@"%lu item(s) could not be changed.", (unsigned long)failed]];
-    }
+    [HapticManager.shared play:HapticTypeSuccess];
+    [ErrorPresenter showToast:enabled ? @"All files enabled" : @"All files disabled"];
+    // The manager posts one "enabled" notification -> onExternalChange
+    // re-applies the filter without re-parsing every archive.
 }
 
 #pragma mark - Import / share / rename / delete / browse
@@ -736,6 +734,22 @@ typedef NS_ENUM(NSInteger, ProfileListFilter) {
     }];
 }
 
+- (void)updateAllOutdated {
+    if (!_manifestItems) [self reloadContent];
+    if (_manifestItems.count == 0) {
+        [ErrorPresenter showInfo:@"Nothing to update" message:@"No managed files in this tab."];
+        return;
+    }
+    _pendingUpdateAllOutdated = YES;
+    if (_checking) return; // the running check finishes, then starts the update
+    if (!_checkResults) {
+        [self checkForUpdatesForce:YES];
+        return;
+    }
+    _pendingUpdateAllOutdated = NO;
+    [self updateAllTapped];
+}
+
 - (void)updateAllTapped {
     if (_manifestItems.count == 0) {
         [ErrorPresenter showInfo:@"Nothing to update" message:@"No managed files in this tab."];
@@ -835,12 +849,14 @@ typedef NS_ENUM(NSInteger, ProfileListFilter) {
         @"source": itemSource,
         @"recordCategory": self.category ?: InstalledItemCategoryMod,
         @"projectType": ([item[@"project_type"] isKindOfClass:[NSString class]] ? item[@"project_type"] : @"mod"),
+        @"replacesFilename": (isUpdate && [item[@"filename"] isKindOfClass:[NSString class]]) ? item[@"filename"] : @"",
     }];
     for (NSDictionary *dep in deps) {
         if (![dep isKindOfClass:[NSDictionary class]]) continue;
         NSString *depPid = dep[@"project_id"];
         if (![depPid isKindOfClass:[NSString class]] || depPid.length == 0) continue;
-        if ([[DependencyResolver shared] isProjectInstalled:depPid category:InstalledItemCategoryMod]) continue;
+        NSString *replacedFile = nil;
+        if (![[DependencyResolver shared] dependencyNeedsDownload:dep replacedFilename:&replacedFile]) continue;
         NSString *depSource = ([dep[@"source"] isKindOfClass:[NSString class]] && [(NSString *)dep[@"source"] length] > 0) ? dep[@"source"] : @"modrinth";
         NSMutableDictionary *depMod = [@{@"project_id": depPid} mutableCopy];
         if ([depSource isEqualToString:@"curseforge"]) depMod[@"_source"] = @"curseforge";
@@ -860,6 +876,7 @@ typedef NS_ENUM(NSInteger, ProfileListFilter) {
             @"source": depSource,
             @"recordCategory": InstalledItemCategoryMod,
             @"projectType": @"mod",
+            @"replacesFilename": replacedFile ?: @"",
         }];
     }
     [self downloadJobQueue:[jobs copy] index:0 done:done];
@@ -922,6 +939,10 @@ typedef NS_ENUM(NSInteger, ProfileListFilter) {
                 [ErrorPresenter showFileError:@"Install" path:filename error:moveErr];
                 if (completion) completion(NO);
                 return;
+            }
+            NSString *replacesName = job[@"replacesFilename"];
+            if (replacesName.length > 0 && [replacesName caseInsensitiveCompare:filename] != NSOrderedSame) {
+                [[InstalledModsManager shared] removeFileNamed:replacesName inDirectory:dir];
             }
             [[InstalledModsManager shared] recordProjectId:job[@"projectId"]
                                                      title:job[@"title"]

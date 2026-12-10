@@ -12,6 +12,10 @@
 @implementation PLPreferences
 
 + (id)defaultPrefForGlobal:(BOOL)global {
+    // Match the region's usual unit instead of forcing Celsius on users who
+    // read Fahrenheit. NSLocaleCountryCode works back to the deployment target.
+    NSString *country = [[NSLocale.currentLocale objectForKey:NSLocaleCountryCode] uppercaseString];
+    NSString *defaultWidgetTempUnit = [country isEqualToString:@"US"] ? @"f" : @"c";
     // Preferences that can be isolated
     NSMutableDictionary<NSString *, NSMutableDictionary *> *defaults = @{
         @"general": @{
@@ -21,16 +25,45 @@
             @"liquid_glass": @NO,
             @"auto_hide_launching": @YES,
             @"widget_menu": @NO,
-            @"widget_show_fps": @NO,
+            @"widget_design": @"sleek-compact",
+            @"widget_show_fps": @YES,
+            @"widget_show_low1": @YES,
+            @"widget_show_low01": @NO,
+            @"widget_show_frametime": @YES,
+            @"widget_show_fps_graph": @YES,
+            @"widget_graph_style": @"line",
+            @"widget_window": @(30),
+            @"widget_low_window": @(30),
+            @"widget_low_mode": @"average",
+            @"widget_include_fg": @NO,
+            @"widget_target_fps": @(60),
+            @"widget_show_target": @YES,
+            @"widget_usage_warn": @(75),
+            @"widget_usage_critical": @(90),
+            @"widget_fps_warn": @(55),
+            @"widget_fps_critical": @(30),
+            @"widget_soc_temp_warn": @(75),
+            @"widget_soc_temp_critical": @(90),
+            @"widget_batt_temp_warn": @(38),
+            @"widget_batt_temp_critical": @(42),
+            @"widget_batt_warn": @(20),
+            @"widget_batt_critical": @(10),
+            @"widget_ping_good": @(50),
+            @"widget_ping_warn": @(100),
+            @"widget_show_cores": @NO,
+            @"widget_show_thermal": @NO,
+            @"widget_show_ping": @NO,
+            @"widget_show_network": @NO,
+            @"widget_ping_target": @"1.1.1.1:443",
             @"widget_show_cpu": @NO,
             @"widget_show_gpu": @NO,
             @"widget_show_temp": @NO,
-            @"widget_temp_unit": @"c",
+            @"widget_temp_unit": defaultWidgetTempUnit,
             @"widget_show_batt": @NO,
             @"widget_show_fgfps": @NO,
             @"widget_show_clock": @NO,
             @"widget_show_lowpower": @NO,
-            @"widget_bg_opacity": @(0),
+            @"widget_bg_opacity": @(40),
             @"widget_ram_style": @"none",
             @"widget_cpu_style": @"percent",
             @"widget_scale": @(100),
@@ -46,6 +79,9 @@
             // Slow auto-roll of the log text (splash panel + in-game overlay).
             @"log_auto_scroll": @YES,
             @"log_scroll_speed": @(1.0),
+            // Marquee for any single-line label whose text is wider than the
+            // label (Settings > Appearance). Off by default; opt-in.
+            @"marquee_enabled": @NO,
         }.mutableCopy,
         @"profile": @{
             // Legacy tab-bar position. The live setting is the per-orientation
@@ -85,7 +121,6 @@
             @"gesture_hotbar": @YES,
             @"gesture_hold": @YES,
             @"doubletap_offhand": @YES,
-            @"show_taps": @NO,
             @"keyboard_editing_toolbar": @NO,
             // Language of the hardware keyboard: "auto" follows the layout the
             // system reports, "vi" always applies the Vietnamese (Telex) rules
@@ -94,6 +129,8 @@
             @"disable_haptics": @NO,
             @"slideable_hotbar": @YES,
             @"press_duration": @(400),
+            @"show_taps": @NO,
+            @"show_taps_style": @"dot",
             @"button_scale": @(100),
             @"mouse_scale": @(100),
             @"mouse_speed": @(100),
@@ -218,6 +255,12 @@
             @"async_shader_compile": @(0),
             @"shader_cache": @(0),
             @"r11g11b10f_fallback": @NO
+        }.mutableCopy,
+        // SimpleFPEWrapper (fixed-function OpenGL -> GLES) on top of MobileGL.
+        // Global default; each profile can override with its "simplefpe" key.
+        // Key MUST exist here or setObject silently drops writes.
+        @"simplefpe": @{
+            @"enabled": @NO
         }.mutableCopy,
         // Renderer TGLMT (libtglmt.dylib). Key PHẢI có sẵn ở đây, nếu không
         // PLPreferences setObject sẽ không tạo được mục mới và setting ghi im lặng.
@@ -483,6 +526,15 @@
     if ([internal isKindOfClass:[NSMutableDictionary class]] &&
         ![internal[@"mg_apple_defaults_v1"] boolValue]) {
         internal[@"mg_apple_defaults_v1"] = @YES;
+    }
+
+    // The marquee shipped enabled by default; reset it once so installs that
+    // ran the previous build pick up the new opt-in default. Manual toggles
+    // made after this migration are preserved.
+    if ([internal isKindOfClass:[NSMutableDictionary class]] &&
+        ![internal[@"marquee_off_default_v1"] boolValue]) {
+        pref[@"general"][@"marquee_enabled"] = @NO;
+        internal[@"marquee_off_default_v1"] = @YES;
     }
 
     return pref;

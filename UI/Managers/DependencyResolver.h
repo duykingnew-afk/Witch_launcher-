@@ -19,6 +19,11 @@ typedef void(^DependencyResolutionCompletion)(NSArray<NSDictionary *> *resolvedD
 // Check if a project is already installed in current profile
 - (BOOL)isProjectInstalled:(NSString *)projectId category:(NSString *)category;
 
+// For an entry from resolveDependenciesForProjectId: says whether it must be downloaded. NO when the
+// dependency is already satisfied. YES otherwise; when the installed copy is another version than the one
+// this mod pins, *replacedFilename is set to that installed file, to delete once the download succeeds.
+- (BOOL)dependencyNeedsDownload:(NSDictionary *)dep replacedFilename:(NSString **)replacedFilename;
+
 // Clear cache
 - (void)clearCache;
 

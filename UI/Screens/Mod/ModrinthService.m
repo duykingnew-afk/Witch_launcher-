@@ -112,6 +112,7 @@ static NSString *const kModrinthBaseURL = @"https://api.modrinth.com/v2";
             NSArray *loaders = ver[@"loaders"] ?: @[];
             NSDictionary *primaryFile = [ver[@"files"] firstObject] ?: @{};
             [versions addObject:@{
+                @"id": ver[@"id"] ?: @"",
                 @"name": name,
                 @"version_number": versionNumber,
                 @"game_versions": gameVersions,

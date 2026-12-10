@@ -103,6 +103,7 @@ static UIImage *DownsampledImageAtPath(NSString *path, CGFloat maxPixel) {
         _colorOverrides = [NSMutableDictionary dictionary];
         _backgroundBlurIntensity = 0;
         _uiOpacity = 1.0;
+        _cardOpacity = 1.0;
         _uiScale = 1.0;
         // Manual Dark/Light must stick on windows created later (sheets,
         // pickers, dialogs) — they default to Unspecified (follow system).
@@ -116,6 +117,7 @@ static UIImage *DownsampledImageAtPath(NSString *path, CGFloat maxPixel) {
         [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(applyNavigationBarTheme) name:AmethystBlurIntensityDidChangeNotification object:nil];
         [[NSUserDefaults standardUserDefaults] registerDefaults:@{
             @"amethyst_ui_opacity": @1.0,
+            @"amethyst_card_opacity": @1.0,
             @"amethyst_ui_scale": @1.0,
             @"amethyst_ui_border_enabled": @NO,
             @"amethyst_ui_border_width": @1.0,
@@ -149,6 +151,8 @@ static UIImage *DownsampledImageAtPath(NSString *path, CGFloat maxPixel) {
 
     _backgroundBlurIntensity = [defaults floatForKey:@"amethyst_bg_blur"];
     _uiOpacity = [defaults floatForKey:@"amethyst_ui_opacity"];
+    _cardOpacity = [defaults floatForKey:@"amethyst_card_opacity"];
+    if (_cardOpacity < 0.0 || _cardOpacity > 1.0) _cardOpacity = 1.0;
     _uiScale = [defaults floatForKey:@"amethyst_ui_scale"];
     if (_uiScale < 0.5 || _uiScale > 1.5) _uiScale = 1.0;
     _uiBorderEnabled = [defaults boolForKey:@"amethyst_ui_border_enabled"];
@@ -291,8 +295,14 @@ static UIImage *DownsampledImageAtPath(NSString *path, CGFloat maxPixel) {
 }
 
 - (void)setUiOpacity:(CGFloat)uiOpacity {
-    _uiOpacity = uiOpacity;
-    [[NSUserDefaults standardUserDefaults] setFloat:uiOpacity forKey:@"amethyst_ui_opacity"];
+    _uiOpacity = MAX(0.0, MIN(uiOpacity, 1.0));
+    [[NSUserDefaults standardUserDefaults] setFloat:_uiOpacity forKey:@"amethyst_ui_opacity"];
+    [self broadcastThemeChange];
+}
+
+- (void)setCardOpacity:(CGFloat)cardOpacity {
+    _cardOpacity = MAX(0.0, MIN(cardOpacity, 1.0));
+    [[NSUserDefaults standardUserDefaults] setFloat:_cardOpacity forKey:@"amethyst_card_opacity"];
     [self broadcastThemeChange];
 }
 
@@ -609,7 +619,7 @@ static void WalkNavBarsForTheme(UIView *view, UINavigationBarAppearance *appeara
     UIColor *override = [self colorOverrideForKey:@"amethyst_card_bg_color"];
     UIColor *color = override;
     if (!color) color = [self isDarkMode] ? [UIColor colorWithRed:0.086 green:0.086 blue:0.094 alpha:1.0] : [UIColor whiteColor];
-    return [color colorWithAlphaComponent:_uiOpacity];
+    return [color colorWithAlphaComponent:_uiOpacity * _cardOpacity];
 }
 
 - (UIColor *)sidebarBackgroundColor {
@@ -629,7 +639,7 @@ static void WalkNavBarsForTheme(UIView *view, UINavigationBarAppearance *appeara
 - (UIColor *)rightPanelBackgroundColor {
     UIColor *override = [self colorOverrideForKey:@"amethyst_rightpanel_bg_color"];
     UIColor *color = override;
-    if (!color) color = self.cardBackgroundColor;
+    if (!color) color = [self isDarkMode] ? [UIColor colorWithRed:0.086 green:0.086 blue:0.094 alpha:1.0] : [UIColor whiteColor];
     return [color colorWithAlphaComponent:_uiOpacity];
 }
 
@@ -823,28 +833,44 @@ static void WalkNavBarsForTheme(UIView *view, UINavigationBarAppearance *appeara
 - (void)resetAppearance {
     [_colorOverrides removeAllObjects];
 
+    // The border color is an appearance color like the others; leaving it out
+    // made it survive a reset (it was read back on the next launch).
     NSArray *colorKeys = @[@"amethyst_accent_color", @"amethyst_bg_color", @"amethyst_card_bg_color",
                            @"amethyst_sidebar_bg_color", @"amethyst_topbar_bg_color", @"amethyst_rightpanel_bg_color",
-                           @"amethyst_text_color", @"amethyst_secondary_text_color"];
+                           @"amethyst_text_color", @"amethyst_secondary_text_color", @"amethyst_ui_border_color"];
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     for (NSString *key in colorKeys) {
         [defaults removeObjectForKey:[self modePrefKeyFor:key dark:YES]];
         [defaults removeObjectForKey:[self modePrefKeyFor:key dark:NO]];
         [defaults removeObjectForKey:key];
     }
-    [defaults removeObjectForKey:@"amethyst_bg_image"];
-    [defaults removeObjectForKey:@"amethyst_bg_video"];
-    [defaults removeObjectForKey:@"amethyst_bg_blur"];
-    [defaults removeObjectForKey:@"amethyst_ui_opacity"];
-    [defaults removeObjectForKey:@"amethyst_ui_scale"];
-    [defaults removeObjectForKey:@"amethyst_settings_blur"];
+
+    // Reset every visual preference shown in Appearance, not just the colors:
+    // panel blurs, border/shell values and the remaining sliders used to keep
+    // their old values after tapping Reset Appearance.
+    NSArray *appearanceKeys = @[@"amethyst_bg_image", @"amethyst_bg_video", @"amethyst_bg_blur",
+                                @"amethyst_ui_opacity", @"amethyst_card_opacity", @"amethyst_ui_scale",
+                                @"amethyst_settings_blur", @"amethyst_topbar_blur",
+                                @"amethyst_sidebar_blur", @"amethyst_rightpanel_blur",
+                                @"amethyst_ui_border_enabled", @"amethyst_ui_border_width",
+                                @"amethyst_ui_border_radius", @"amethyst_shell_gap",
+                                @"amethyst_shell_inner_gap"];
+    for (NSString *key in appearanceKeys) {
+        [defaults removeObjectForKey:key];
+    }
 
     _backgroundImage = nil;
     _blurredBackgroundImage = nil;
     _backgroundVideoURL = nil;
     _backgroundBlurIntensity = 0;
     _uiOpacity = 1.0;
+    _cardOpacity = 1.0;
     _uiScale = 1.0;
+    // The border properties are plain ivars cached at launch; removing the
+    // defaults alone left the old outline on screen until the next launch.
+    _uiBorderEnabled = NO;
+    _uiBorderWidth = 1.0;
+    _uiBorderCornerRadius = 10.0;
 
     NSString *imgPath = amethyst_hidden_path(@"amethyst_bg.png");
     [[NSFileManager defaultManager] removeItemAtPath:imgPath error:nil];

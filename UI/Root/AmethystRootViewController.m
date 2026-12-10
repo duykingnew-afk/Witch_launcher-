@@ -45,61 +45,10 @@
 @property (nonatomic) BOOL quickPanelOpen;
 @end
 
-// "What's new" sheet. Shown once per WitchChangelogID on the first launch that has it.
-static NSString *const WitchChangelogID = @"0.0.6-beta2";
-static NSString *const WitchChangelogSeenKey = @"witch.changelog_seen";
-
-@interface WitchChangelogViewController : UIViewController
-@end
-
-@implementation WitchChangelogViewController
-
-- (void)viewDidLoad {
-    [super viewDidLoad];
-    self.title = localize(@"changelog.title", nil);
-    self.view.backgroundColor = [UIColor systemBackgroundColor];
-    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(dismissChangelog)];
-
-    UITextView *text = [[UITextView alloc] initWithFrame:CGRectZero];
-    text.translatesAutoresizingMaskIntoConstraints = NO;
-    text.editable = NO;
-    text.alwaysBounceVertical = YES;
-    text.backgroundColor = [UIColor clearColor];
-    text.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
-    text.textColor = [UIColor labelColor];
-    text.textContainerInset = UIEdgeInsetsMake(16, 16, 16, 16);
-    text.text = localize(@"changelog.body", nil);
-    [self.view addSubview:text];
-    [NSLayoutConstraint activateConstraints:@[
-        [text.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor],
-        [text.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
-        [text.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
-        [text.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
-    ]];
-}
-
-- (void)dismissChangelog {
-    [self dismissViewControllerAnimated:YES completion:nil];
-}
-
-@end
-
 @implementation AmethystRootViewController
 
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
-    [self showChangelogIfNeeded];
-}
-
-- (void)showChangelogIfNeeded {
-    NSString *seen = getPrefObject(WitchChangelogSeenKey);
-    if ([seen isKindOfClass:[NSString class]] && [seen isEqualToString:WitchChangelogID]) return;
-    // Another modal (for example the update sheet) is up: try again on the next appearance.
-    if (self.presentedViewController) return;
-    setPrefObject(WitchChangelogSeenKey, WitchChangelogID);
-    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:[[WitchChangelogViewController alloc] init]];
-    nav.modalPresentationStyle = UIModalPresentationPageSheet;
-    [self presentViewController:nav animated:YES completion:nil];
 }
 
 - (void)viewDidLoad {
@@ -362,6 +311,27 @@ static NSString *const WitchChangelogSeenKey = @"witch.changelog_seen";
     [UIViewController attemptRotationToDeviceOrientation];
 }
 
+// The root view's cached safe-area insets can lag one layout pass behind a
+// rotation (and behind applyUIScaleToRootView rewriting its bounds). The
+// window's insets are authoritative for the current orientation, so derive
+// the shell's insets from them, converted into the zoomed virtual canvas.
+- (UIEdgeInsets)currentSafeAreaInsets {
+    UIEdgeInsets insets = self.view.safeAreaInsets;
+    UIWindow *window = self.view.window;
+    if (!window) return insets;
+    CGRect winBounds = window.bounds;
+    CGRect viewFrame = self.view.frame;
+    if (fabs(viewFrame.size.width - winBounds.size.width) > 0.5 ||
+        fabs(viewFrame.size.height - winBounds.size.height) > 0.5) {
+        return insets;
+    }
+    CGFloat scale = ThemeManager.shared.uiScale;
+    if (scale <= 0.001) scale = 1.0;
+    UIEdgeInsets winInsets = window.safeAreaInsets;
+    return UIEdgeInsetsMake(winInsets.top / scale, winInsets.left / scale,
+                            winInsets.bottom / scale, winInsets.right / scale);
+}
+
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
 
@@ -392,7 +362,7 @@ static NSString *const WitchChangelogSeenKey = @"witch.changelog_seen";
     CGFloat fGap = MAX(0.0, MIN([shellDefs floatForKey:@"amethyst_shell_gap"], 12.0));
     CGFloat innerGap = MAX(0.0, MIN([shellDefs floatForKey:@"amethyst_shell_inner_gap"], 12.0));
 
-    UIEdgeInsets safeArea = self.view.safeAreaInsets;
+    UIEdgeInsets safeArea = [self currentSafeAreaInsets];
 
     CGFloat topBarY = safeArea.top;
 
@@ -418,13 +388,13 @@ static NSString *const WitchChangelogSeenKey = @"witch.changelog_seen";
                                                                          rightPanelWidth:rightPanelWidth
                                                                                 safeArea:safeArea bounds:bounds];
     // Square top corners: the bar sits flush under the top bar — rounding the
-    // T-junction leaves ugly notches.
+    // T-junction leaves ugly notches. Only the bottom edge may stay rounded.
     if ([[self sidebarPositionForPortrait:isPortrait] isEqualToString:@"right"]) {
-        [self styleFloatingView:_sidebarVC.view corners:kCALayerMaxXMinYCorner | kCALayerMaxXMaxYCorner];
+        [self styleFloatingView:_sidebarVC.view corners:kCALayerMaxXMaxYCorner];
     } else if ([[self sidebarPositionForPortrait:isPortrait] isEqualToString:@"bottom"]) {
         [self styleFloatingView:_sidebarVC.view corners:kCALayerMinXMaxYCorner | kCALayerMaxXMaxYCorner];
     } else {
-        [self styleFloatingView:_sidebarVC.view corners:kCALayerMinXMinYCorner | kCALayerMinXMaxYCorner];
+        [self styleFloatingView:_sidebarVC.view corners:kCALayerMinXMaxYCorner];
     }
     _sidebarBorder.hidden = YES;
 
@@ -519,7 +489,10 @@ static NSString *const WitchChangelogSeenKey = @"witch.changelog_seen";
 
 - (void)viewSafeAreaInsetsDidChange {
     [super viewSafeAreaInsetsDidChange];
+    // Re-run the shell layout immediately with the fresh insets instead of
+    // waiting for a later pass (rotation used to leave the top bar offset).
     [self.view setNeedsLayout];
+    [self.view layoutIfNeeded];
 }
 
 - (UIInterfaceOrientationMask)supportedInterfaceOrientations {
@@ -531,7 +504,15 @@ static NSString *const WitchChangelogSeenKey = @"witch.changelog_seen";
     self.view.backgroundColor = theme.backgroundColor;
     _sidebarBorder.backgroundColor = theme.separatorColor;
     [self styleFloatingView:_topBar corners:kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner];
-    [self styleFloatingView:_sidebarVC.view corners:kCALayerMinXMaxYCorner];
+    BOOL isPortrait = self.view.bounds.size.width < self.view.bounds.size.height;
+    NSString *sidebarPos = [self sidebarPositionForPortrait:isPortrait];
+    if ([sidebarPos isEqualToString:@"right"]) {
+        [self styleFloatingView:_sidebarVC.view corners:kCALayerMaxXMaxYCorner];
+    } else if ([sidebarPos isEqualToString:@"bottom"]) {
+        [self styleFloatingView:_sidebarVC.view corners:kCALayerMinXMaxYCorner | kCALayerMaxXMaxYCorner];
+    } else {
+        [self styleFloatingView:_sidebarVC.view corners:kCALayerMinXMaxYCorner];
+    }
     [self styleFloatingView:_rightPanelVC.view corners:kCALayerMaxXMaxYCorner];
     [self updateShellBorderPath];
     [self.view setNeedsLayout];
@@ -706,6 +687,15 @@ static NSString *const WitchChangelogSeenKey = @"witch.changelog_seen";
         // drift away from the zoomed layout; re-assert the scale once the
         // rotation settles.
         [ThemeManager.shared applyUIScaleToAllWindows];
+        // The window's safe area can settle one runloop after the rotation
+        // animation ends. Lay out now and once more on the next tick so the
+        // top bar and shell never keep the previous orientation's inset.
+        [self.view setNeedsLayout];
+        [self.view layoutIfNeeded];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self.view setNeedsLayout];
+            [self.view layoutIfNeeded];
+        });
     }];
 }
 
@@ -861,7 +851,7 @@ static NSString *const WitchChangelogSeenKey = @"witch.changelog_seen";
 }
 
 - (void)layoutQuickPanel:(BOOL)visible {
-    UIEdgeInsets safeArea = self.view.safeAreaInsets;
+    UIEdgeInsets safeArea = [self currentSafeAreaInsets];
     CGFloat w = [self quickPanelWidth];
     CGFloat top = safeArea.top + 2 + 44.0;
     CGFloat h = self.view.bounds.size.height - top - safeArea.bottom - 5.0;
