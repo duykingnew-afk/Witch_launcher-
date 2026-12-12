@@ -28,6 +28,14 @@ static UIColor *LGAdaptiveTint(void) {
     }];
 }
 
+static UIColor *LGAdaptiveRim(void) {
+    return [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *traitCollection) {
+        return traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark
+            ? [UIColor colorWithWhite:1.0 alpha:0.22]
+            : [UIColor colorWithWhite:1.0 alpha:0.55];
+    }];
+}
+
 static UICornerConfiguration *LGConfigurationForRadius(CGFloat radius, CACornerMask mask) API_AVAILABLE(ios(26.0));
 static UICornerConfiguration *LGConfigurationForRadius(CGFloat radius, CACornerMask mask) {
     UICornerRadius *rounded = [UICornerRadius fixedRadius:MAX(0.0, radius)];
@@ -73,9 +81,9 @@ static UICornerConfiguration *LGConfigurationForRadius(CGFloat radius, CACornerM
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         weakSelf.refreshPending = NO;
-        if ([UIView lg_isEnabled]) {
-            [UIView lg_refreshAllInWindows];
-        }
+        // Refresh whichever way the switch went: turning Liquid Glass off must
+        // also strip the effect from views that already carry it.
+        [UIView lg_refreshAllInWindows];
     });
 }
 
@@ -88,6 +96,10 @@ static void LGEnsureCenter(void) {
 @implementation UIView (LiquidGlass)
 
 + (BOOL)lg_isAvailable {
+    return YES;
+}
+
++ (BOOL)lg_hasNativeGlass {
     if (@available(iOS 26.0, *)) {
         return NSClassFromString(@"UIGlassEffect") != nil;
     }
@@ -95,19 +107,22 @@ static void LGEnsureCenter(void) {
 }
 
 + (BOOL)lg_isEnabled {
-    if (![self lg_isAvailable]) return NO;
     LGEnsureCenter();
     return getPrefBool(@"general.liquid_glass");
 }
 
 + (UIVisualEffect *)lg_makeEffectWithTint:(UIColor *)tintColor {
-    if (@available(iOS 26.0, *)) {
-        UIGlassEffect *effect = [UIGlassEffect effectWithStyle:UIGlassEffectStyleRegular];
-        effect.interactive = NO;
-        effect.tintColor = tintColor ?: LGAdaptiveTint();
-        return effect;
+    if ([self lg_hasNativeGlass]) {
+        if (@available(iOS 26.0, *)) {
+            UIGlassEffect *effect = [UIGlassEffect effectWithStyle:UIGlassEffectStyleRegular];
+            effect.interactive = NO;
+            effect.tintColor = tintColor ?: LGAdaptiveTint();
+            return effect;
+        }
     }
-    return nil;
+    // Frosted fallback below iOS 26: a thin system material. The tint and the
+    // rim are added to the effect view in lg_refreshLiquidGlass.
+    return [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterial];
 }
 
 + (void)lg_configureGlassEffectView:(UIVisualEffectView *)effectView
@@ -197,11 +212,16 @@ static void LGEnsureCenter(void) {
 
     UIVisualEffectView *effectView = config.effectView;
     effectView.effect = [UIView lg_makeEffectWithTint:config.tintColor];
-    if (@available(iOS 26.0, *)) {
-        [UIView lg_configureGlassEffectView:effectView cornerRadius:config.cornerRadius maskedCorners:config.maskedCorners];
-    } else {
-        effectView.layer.cornerRadius = config.cornerRadius;
-        effectView.layer.maskedCorners = config.maskedCorners;
+    [UIView lg_configureGlassEffectView:effectView cornerRadius:config.cornerRadius maskedCorners:config.maskedCorners];
+    if (![UIView lg_hasNativeGlass]) {
+        // Frosted fallback: a faint tint and a light rim on the content view,
+        // which sits above the blur backdrop so the rim stays visible.
+        UIView *content = effectView.contentView;
+        content.backgroundColor = config.tintColor ?: LGAdaptiveTint();
+        content.layer.cornerRadius = MAX(0.0, config.cornerRadius);
+        content.layer.maskedCorners = config.maskedCorners;
+        content.layer.borderWidth = 0.5;
+        content.layer.borderColor = [LGAdaptiveRim() resolvedColorWithTraitCollection:effectView.traitCollection].CGColor;
     }
     self.backgroundColor = [UIColor clearColor];
 }
@@ -219,9 +239,12 @@ static void LGEnsureCenter(void) {
 - (void)lg_removeGlassEffect {
     AmethystLiquidGlassConfig *config = objc_getAssociatedObject(self, kLiquidGlassConfigKey);
     if (!config) return;
+    // Only a view that actually carried glass gets its colour restored. Views
+    // that never had it keep whatever colour their owner set since.
+    BOOL hadGlass = config.effectView != nil;
     [config.effectView removeFromSuperview];
     config.effectView = nil;
-    if (config.baseColorCaptured) {
+    if (hadGlass && config.baseColorCaptured) {
         self.backgroundColor = config.baseColor;
     }
 }
@@ -238,10 +261,6 @@ static void LGEnsureCenter(void) {
         });
         return;
     }
-    if (![UIView lg_isEnabled]) {
-        return;
-    }
-
     /* sharedApplication is nil before UIKit has started (a broadcast can fire
      * during app bootstrap), and connectedScenes / windows can evaluate to
      * nil mid-launch — e.g. before a scene has connected. The iOS 26/27 SDK

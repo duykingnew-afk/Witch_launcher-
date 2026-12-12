@@ -161,12 +161,12 @@ static NSString * const kDefaultBlurPrefKey = @"amethyst_settings_blur";
 }
 
 - (void)updateGlassCornerConfiguration {
-    if (@available(iOS 26.0, *)) {
-        UIView *host = self.superview;
-        [UIView lg_configureGlassEffectView:_effectView
-                                cornerRadius:host.layer.cornerRadius
-                               maskedCorners:host.layer.maskedCorners];
-    }
+    // Runs on every iOS version: the frosted fallback needs the host's corners
+    // too, not only the iOS 26 cornerConfiguration.
+    UIView *host = self.superview;
+    [UIView lg_configureGlassEffectView:_effectView
+                            cornerRadius:host.layer.cornerRadius
+                           maskedCorners:host.layer.maskedCorners];
 }
 
 + (void)installInView:(UIView *)containerView {

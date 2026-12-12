@@ -547,9 +547,8 @@ static BOOL isPercentPrefKey(NSString *key) {
         }
     }
     NSMutableArray *appearanceItems = [_sections[appearanceIndex][@"items"] mutableCopy];
-    if (@available(iOS 26.0, *)) {
-        [appearanceItems insertObject:@{@"type": @"switch", @"label": @"Liquid Glass", @"key": @"general.liquid_glass"} atIndex:0];
-    }
+    // Offered on every iOS version: native glass on 26+, frosted fallback before.
+    [appearanceItems insertObject:@{@"type": @"switch", @"label": @"Liquid Glass", @"key": @"general.liquid_glass"} atIndex:0];
     NSMutableDictionary *appearanceSection = [_sections[appearanceIndex] mutableCopy];
     appearanceSection[@"items"] = appearanceItems;
     NSMutableArray *mutableSections = [_sections mutableCopy];
