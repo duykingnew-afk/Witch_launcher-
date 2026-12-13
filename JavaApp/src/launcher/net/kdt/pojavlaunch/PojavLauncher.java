@@ -869,6 +869,21 @@ public class PojavLauncher {
         probe.start();
     }
 
+    // Lowers one numeric options.txt entry to max. A value at or below max is
+    // kept as the player set it; a missing or unreadable value becomes max.
+    private static void capOption(String key, int max) {
+        String value = MCOptionUtils.get(key);
+        boolean overCap;
+        try {
+            overCap = value == null || Integer.parseInt(value) > max;
+        } catch (NumberFormatException e) {
+            overCap = true;
+        }
+        if (overCap) {
+            MCOptionUtils.set(key, String.valueOf(max));
+        }
+    }
+
     public static void launchMinecraft(String[] args) throws Throwable {
         // Args for Spiral Knights
         System.setProperty("appdir", "./spiral");
@@ -944,6 +959,14 @@ public class PojavLauncher {
             MCOptionUtils.set("preferredGraphicsBackend", "vulkan");
         } else if (renderer != null && !renderer.isEmpty()) {
             MCOptionUtils.set("preferredGraphicsBackend", "opengl");
+        }
+        // WitchPerfPreset (Minecraft 1.21.1 on devices under 4 GB RAM, see
+        // init_loadCustomEnv): fast graphics and capped distances. The 60 FPS
+        // cap already arrives through maxFps above.
+        if ("1".equals(System.getenv("WITCH_PERF_1211"))) {
+            MCOptionUtils.set("graphicsMode", "0");
+            capOption("renderDistance", 6);
+            capOption("simulationDistance", 5);
         }
         MCOptionUtils.save();
 

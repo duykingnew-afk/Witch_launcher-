@@ -108,7 +108,10 @@
             // Uncapped present: lets the render loop run faster than the panel
             // refresh (the extra frames are dropped at present time). Default
             // OFF so the stock behaviour stays display-paced.
-            @"uncapped": @NO
+            @"uncapped": @NO,
+            // WitchPerfPreset: on by default, but it only acts on Minecraft 1.21.1
+            // with less than 4 GB RAM (see Natives/WitchPerfPreset.m).
+            @"perf_preset_1211": @YES
         }.mutableCopy,
         @"control": @{
             @"default_ctrl": @"default.json",

@@ -2,6 +2,7 @@
 #import "LauncherPreferences.h"
 #import "PLProfiles.h"
 #import "utils.h"
+#import "WitchPerfPreset.h"
 #import <Metal/Metal.h>
 #include <dlfcn.h>
 #include <stdlib.h>
@@ -27,7 +28,7 @@ extern int windowWidth, windowHeight;
 static CGFloat MobileGLDrawableScale(CALayer *layer) {
     CGFloat current = layer.contentsScale;
     if (current > 1.0) return current;
-    CGFloat res = getPrefFloat(@"video.resolution") / 100.0;
+    CGFloat res = WitchPerfResolutionScale();
     if (res <= 0) res = 1.0;
     return UIScreen.mainScreen.scale * res;
 }

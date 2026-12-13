@@ -344,6 +344,7 @@ egl_bridge.m
     ios_uikit_bridge.m
     utils.m
     WitchBranchDefaults.m
+    WitchPerfPreset.m
     PluginKit/WitchPlugin.m
     PluginKit/WitchPluginManager.m
     PluginKit/WitchPluginRuntime.m

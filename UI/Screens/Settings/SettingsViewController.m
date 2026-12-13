@@ -289,6 +289,7 @@ static BOOL isPercentPrefKey(NSString *key) {
                 @{@"key": @"260", @"name": @"260"},
             ]},
             @{@"type": @"switch", @"label": localize(@"preference.title.uncapped", nil), @"key": @"video.uncapped"},
+            @{@"type": @"switch", @"label": @"1.21.1 preset (RAM < 4 GB)", @"key": @"video.perf_preset_1211"},
             @{@"type": @"switch", @"label": localize(@"preference.title.performance_hud", nil), @"key": @"video.performance_hud"},
             @{@"type": @"switch", @"label": localize(@"preference.title.fullscreen_airplay", nil), @"key": @"video.fullscreen_airplay"},
             @{@"type": @"navigate", @"label": localize(@"jit.title", nil), @"vc": @"WitchJITSettingsViewController"},

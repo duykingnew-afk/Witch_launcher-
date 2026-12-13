@@ -3,6 +3,7 @@
 #import "JavaGUIViewController.h"
 #import "JavaLauncher.h"
 #import "LauncherPreferences.h"
+#import "WitchPerfPreset.h"
 #import "PLLogOutputView.h"
 #import "TrackedTextField.h"
 #import "UnzipKit.h"
@@ -213,7 +214,7 @@ void AWTInputBridge_sendKey(int keycode) {
     }
 
     // Send cursor position to AWT
-    CGFloat screenScale = UIScreen.mainScreen.scale * getPrefFloat(@"video.resolution") / 100.0;
+    CGFloat screenScale = UIScreen.mainScreen.scale * WitchPerfResolutionScale();
     AWTInputBridge_nativeSendData(EVENT_TYPE_CURSOR_POS, (int)(location.x * screenScale), (int)(location.y * screenScale), 0, 0);
 }
 
@@ -225,7 +226,7 @@ void AWTInputBridge_sendKey(int keycode) {
         NSString *activeTypeId = [CursorTypeManager currentActiveTypeId];
         self.mousePointerView.frame = [CursorManager displayFrameForMouseFrame:self.virtualMouseFrame typeId:activeTypeId];
         // Send cursor position to AWT
-        CGFloat screenScale = UIScreen.mainScreen.scale * getPrefFloat(@"video.resolution") / 100.0;
+        CGFloat screenScale = UIScreen.mainScreen.scale * WitchPerfResolutionScale();
         AWTInputBridge_nativeSendData(EVENT_TYPE_CURSOR_POS, (int)(_virtualMouseFrame.origin.x * screenScale), (int)(_virtualMouseFrame.origin.y * screenScale), 0, 0);
     }
 }
@@ -258,7 +259,7 @@ void AWTInputBridge_sendKey(int keycode) {
     virtualMouseEnabled = getPrefBool(@"control.virtmouse_enable");
 
     CGRect screenBounds = self.view.bounds;
-    CGFloat screenScale = UIScreen.mainScreen.scale * getPrefFloat(@"video.resolution") / 100.0;
+    CGFloat screenScale = UIScreen.mainScreen.scale * WitchPerfResolutionScale();
     windowWidth = roundf(screenBounds.size.width * screenScale);
     windowHeight = roundf(screenBounds.size.height * screenScale);
     // Resolution should not be odd
@@ -532,7 +533,7 @@ dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
 - (void)surfaceOnClick:(UITapGestureRecognizer *)sender {
     if (!self.surfaceScrollView.shouldTriggerClick) return;
     if (sender.state == UIGestureRecognizerStateRecognized) {
-        CGFloat screenScale = UIScreen.mainScreen.scale * getPrefFloat(@"video.resolution") / 100.0;
+        CGFloat screenScale = UIScreen.mainScreen.scale * WitchPerfResolutionScale();
         CGPoint location = virtualMouseEnabled ?
             self.surfaceScrollView.virtualMouseFrame.origin:
             [sender locationInView:sender.view];

@@ -1,4 +1,5 @@
 #import "BackupManager.h"
+#import "WitchPerfPreset.h"
 #import <AVFoundation/AVFoundation.h>
 #import <QuartzCore/QuartzCore.h>
 #import <GameController/GameController.h>
@@ -838,7 +839,7 @@ static GameSurfaceView* pojavWindow;
         }
     }
 
-    resolutionScale = getPrefFloat(@"video.resolution") / 100.0;
+    resolutionScale = WitchPerfResolutionScale();
 
     // viewDidLoad calls this before creating surfaceView; don't publish a
     // zero-sized framebuffer to the game and don't overwrite valid metrics.

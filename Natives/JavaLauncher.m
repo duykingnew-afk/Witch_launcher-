@@ -26,6 +26,7 @@
 #include "SimpleFPEConfig.h"
 #include "TGLMTConfig.h"
 #include "MemSampler.h"
+#import "WitchPerfPreset.h"
 
 // MetalBridgeKit.framework (vendored in Frameworks/, dlopened for the
 // metal_macos renderer). Runtime link only: its ObjC classes do not exist
@@ -221,10 +222,19 @@ void init_loadCustomEnv() {
     // env block so an explicit AMETHYST_* line in java.env_variables wins.
     // The JVM snapshots the environment at boot, so this must run before
     // JLI_Launch (it does: called from the pre-JVM init path).
+    // WitchPerfPreset (Minecraft 1.21.1 on devices under 4 GB RAM): a 60 FPS
+    // ceiling and uncapped present off. WITCH_PERF_1211 tells the Java side to
+    // lower graphicsMode and the distance options in options.txt.
+    BOOL perfPreset = WitchPerfPresetActive();
+    setenv("WITCH_PERF_1211", perfPreset ? "1" : "0", 1);
+
     BOOL vsyncOn = getPrefBool(@"video.vsync");
     setenv("AMETHYST_VSYNC", vsyncOn ? "1" : "0", 1);
     NSString *maxFps = getPrefObject(@"video.max_framerate");
     if (![maxFps isKindOfClass:[NSString class]] || maxFps.length == 0) maxFps = @"0";
+    if (perfPreset && (maxFps.integerValue <= 0 || maxFps.integerValue > WitchPerfMaxFps)) {
+        maxFps = [NSString stringWithFormat:@"%ld", (long)WitchPerfMaxFps];
+    }
     setenv("AMETHYST_MAX_FPS", maxFps.UTF8String, 1);
     NSLog(@"[JavaLauncher] Frame pacing: vsync=%@ maxFps=%@",
           vsyncOn ? @"on" : @"off", maxFps);
@@ -236,10 +246,14 @@ void init_loadCustomEnv() {
     // blocking and frames that find no drawable are dropped instead, so the
     // render loop runs at the speed the device can actually sustain.
     // Only MoltenVK reads this, so the OpenGL/ANGLE path is unaffected.
-    BOOL uncapped = getPrefBool(@"video.uncapped");
+    BOOL uncapped = getPrefBool(@"video.uncapped") && !perfPreset;
     setenv("WITCH_UNCAPPED_PRESENT", uncapped ? "1" : "0", 1);
     setenv("AMETHYST_UNCAPPED", uncapped ? "1" : "0", 1);
     NSLog(@"[JavaLauncher] Uncapped present: %@", uncapped ? @"on" : @"off");
+    if (perfPreset) {
+        NSLog(@"[WitchPerf] 1.21.1 preset on: render scale <= %.0f%%, maxFps %ld",
+              WitchPerfResolutionCap * 100, (long)WitchPerfMaxFps);
+    }
 
     NSString *envvars = getPrefObject(@"java.env_variables");
     if (envvars == nil) return;
