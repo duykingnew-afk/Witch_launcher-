@@ -5,16 +5,14 @@ extern NSString * const kLiquidGlassTag;
 
 @interface UIView (LiquidGlass)
 
-// Liquid Glass is offered on every iOS version. iOS 26+ uses the native
-// UIGlassEffect; older systems get a frosted fallback (thin material, faint
-// tint and a light rim) that reads as glass.
-+ (BOOL)lg_isAvailable;      // always YES; kept for existing call sites
-+ (BOOL)lg_hasNativeGlass;   // YES only where UIGlassEffect exists (iOS 26+)
+// iOS 26+ only. On older systems the preference is ignored and the normal
+// opaque/blurred appearance is kept.
++ (BOOL)lg_isAvailable;
 + (BOOL)lg_isEnabled;
 + (UIVisualEffect *)lg_makeEffectWithTint:(UIColor *)tintColor;
 + (void)lg_configureGlassEffectView:(UIVisualEffectView *)effectView
                        cornerRadius:(CGFloat)radius
-                      maskedCorners:(CACornerMask)maskedCorners;
+                      maskedCorners:(CACornerMask)maskedCorners API_AVAILABLE(ios(26.0));
 
 // Applies a real UIGlassEffect background. The original background colour is
 // remembered and restored when Liquid Glass is switched off.

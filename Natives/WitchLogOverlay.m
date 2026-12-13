@@ -5,7 +5,6 @@
 #import "LauncherPreferences.h"
 #import "ErrorPresenter.h"
 #import "utils.h"
-#import "UIView+LiquidGlass.h"
 
 static const CGFloat kLogHeightRatio = 0.55;
 static const CGFloat kLogHeightMin  = 230.0;
@@ -94,11 +93,6 @@ static const CGFloat kLogHeightMax  = 560.0;
     _captureButton.titleEdgeInsets = UIEdgeInsetsMake(0, 6, 0, -2);
     [_captureButton addTarget:self action:@selector(captureButtonTapped) forControlEvents:UIControlEventTouchUpInside];
     [_content addSubview:_captureButton];
-    // Liquid Glass on the top-right on/off pair (native on iOS 26+, frosted
-    // fallback before). The overlay always sits on its dark scrim, so the glass
-    // keeps a dark appearance and the white glyphs stay readable.
-    _captureButton.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
-    [_captureButton lg_enableLiquidGlassWithTint:nil cornerRadius:13.0 maskedCorners:kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner | kCALayerMinXMaxYCorner | kCALayerMaxXMaxYCorner];
 
     // Clear-log disc: same frosted style as the pause button, right of it.
     _clearButton = [UIButton buttonWithType:UIButtonTypeCustom];
@@ -112,8 +106,6 @@ static const CGFloat kLogHeightMax  = 560.0;
     _clearButton.accessibilityLabel = localize(@"witch.log_clear", nil);
     [_clearButton addTarget:self action:@selector(clearButtonTapped) forControlEvents:UIControlEventTouchUpInside];
     [_content addSubview:_clearButton];
-    _clearButton.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
-    [_clearButton lg_enableLiquidGlassWithTint:nil cornerRadius:13.0 maskedCorners:kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner | kCALayerMinXMaxYCorner | kCALayerMaxXMaxYCorner];
     return self;
 }
 
@@ -164,10 +156,6 @@ static const CGFloat kLogHeightMax  = 560.0;
     self.frame = host.bounds;
     self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     [host addSubview:self];
-    // The overlay leaves its window while hidden, so the window-wide refresh
-    // cannot reach these buttons. Re-sync their glass with the current switch.
-    [self.captureButton lg_refreshLiquidGlass];
-    [self.clearButton lg_refreshLiquidGlass];
     [self refreshCaptureUI];
     [self.logView reloadFromLogBuffer];
     [self.logView startAutoScrollIfNeeded];
