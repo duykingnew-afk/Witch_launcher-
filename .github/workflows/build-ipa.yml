@@ -153,7 +153,14 @@ jobs:
           HOMEBREW_NO_REQUIRE_TAP_TRUST: 1
         run: |
           brew untap aws/tap 2>/dev/null || true
-          brew update
+          # Homebrew builds no new bottles for Intel, so updating first makes it
+          # compile upgrades from source for a very long time. On Intel keep the
+          # image's versions and only add what it lacks.
+          if [ "$(uname -m)" = "x86_64" ]; then
+            export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
+          else
+            brew update
+          fi
           brew install make wget ldid autoconf pkg-config xcodegen
           sudo mkdir -p /usr/local/bin
           # map the gmake binary symlink seamlessly across the target build runner paths
