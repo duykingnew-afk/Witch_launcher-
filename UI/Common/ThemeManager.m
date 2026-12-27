@@ -673,10 +673,26 @@ static void WalkNavBarsForTheme(UIView *view, UINavigationBarAppearance *appeara
 }
 
 - (BOOL)isDarkMode {
-    if (_interfaceStyle == UIUserInterfaceStyleUnspecified) {
-        return UITraitCollection.currentTraitCollection.userInterfaceStyle == UIUserInterfaceStyleDark;
+    if (_interfaceStyle != UIUserInterfaceStyleUnspecified) {
+        return _interfaceStyle == UIUserInterfaceStyleDark;
     }
-    return _interfaceStyle == UIUserInterfaceStyleDark;
+    // Follow the system style through a live window. currentTraitCollection
+    // only reflects the view UIKit is drawing or laying out, so colours read
+    // from viewDidLoad or a theme notification could come out light on a
+    // dark device, leaving black text on a dark sheet.
+    UITraitCollection *traits = nil;
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        for (UIWindow *window in ((UIWindowScene *)scene).windows) {
+            if (window.isKeyWindow) {
+                traits = window.traitCollection;
+                break;
+            }
+        }
+        if (traits) break;
+    }
+    if (!traits) traits = UITraitCollection.currentTraitCollection;
+    return traits.userInterfaceStyle == UIUserInterfaceStyleDark;
 }
 
 - (UIColor *)accentColor {
