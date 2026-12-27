@@ -13,6 +13,11 @@ on:
         description: Publish the build to the rolling pre-release
         type: boolean
         default: false
+      runner:
+        description: macOS machine for the build (Intel has its own queue)
+        type: choice
+        options: [macos-26-intel, macos-26]
+        default: macos-26-intel
 
 concurrency:
   group: witch-prerelease-${{ github.ref }}
@@ -54,6 +59,7 @@ jobs:
       app_version: ${{ needs.version.outputs.app_version }}
       build_number: ${{ needs.version.outputs.build_number }}
       release: false
+      runner: ${{ inputs.runner || 'macos-26' }}
     secrets: inherit
 
   publish:
