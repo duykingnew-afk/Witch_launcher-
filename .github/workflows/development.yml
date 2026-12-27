@@ -8,6 +8,11 @@ on:
   push:
     branches: ['beta']
   workflow_dispatch:
+    inputs:
+      publish_prerelease:
+        description: Publish the build to the rolling pre-release
+        type: boolean
+        default: false
 
 concurrency:
   group: witch-prerelease-${{ github.ref }}
@@ -54,6 +59,8 @@ jobs:
   publish:
     name: Publish Pre-release
     needs: [version, build]
+    # Manual runs only build the IPA unless publishing is ticked.
+    if: github.event_name == 'push' || inputs.publish_prerelease
     runs-on: ubuntu-latest
     permissions:
       contents: write
