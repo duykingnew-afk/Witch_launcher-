@@ -151,18 +151,31 @@ jobs:
       - name: Install brew dependencies
         env:
           HOMEBREW_NO_REQUIRE_TAP_TRUST: 1
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           brew untap aws/tap 2>/dev/null || true
-          # Homebrew builds no new bottles for Intel, so updating first makes it
-          # compile upgrades from source for a very long time. On Intel keep the
-          # image's versions and only add what it lacks.
+          sudo mkdir -p /usr/local/bin
           if [ "$(uname -m)" = "x86_64" ]; then
-            export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
+            # Homebrew builds no new bottles for Intel, so it would compile ldid's
+            # dependencies and XcodeGen from source. wget, autoconf and pkgconf are
+            # already on the image; fetch the other two as release binaries.
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install make
+            gh release download v2.1.5-procursus7 --repo ProcursusTeam/ldid \
+              --pattern ldid_macosx_x86_64 --dir "$RUNNER_TEMP"
+            sudo install -m755 "$RUNNER_TEMP/ldid_macosx_x86_64" /usr/local/bin/ldid
+            gh release download 2.46.0 --repo yonaskolb/XcodeGen \
+              --pattern xcodegen.zip --dir "$RUNNER_TEMP"
+            unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
+            echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
+            # Fail here, not in the middle of the build, if either cannot run
+            # (the Makefile probes ldid by calling it with no arguments).
+            ldid >/dev/null 2>&1
+            "$RUNNER_TEMP/xcodegen/bin/xcodegen" --version
+            autoconf --version | head -1; wget --version | head -1; pkg-config --version
           else
             brew update
+            brew install make wget ldid autoconf pkg-config xcodegen
           fi
-          brew install make wget ldid autoconf pkg-config xcodegen
-          sudo mkdir -p /usr/local/bin
           # map the gmake binary symlink seamlessly across the target build runner paths
           # On Intel runners brew already installs into /usr/local: nothing to link.
           GMAKE="$(brew --prefix)/bin/gmake"
