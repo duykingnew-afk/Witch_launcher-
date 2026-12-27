@@ -20,27 +20,48 @@
 	<string>Witch</string>
 	<key>CFBundleIcons</key>
 	<dict>
+		<key>CFBundleAlternateIcons</key>
+		<dict>
+			<key>AppIcon-WitchClassic</key>
+			<dict>
+				<key>CFBundleIconFiles</key>
+				<array>
+					<string>AppIcon-WitchClassic60x60</string>
+				</array>
+			</dict>
+		</dict>
 		<key>CFBundlePrimaryIcon</key>
 		<dict>
 			<key>CFBundleIconFiles</key>
 			<array>
-				<string>AppIcon-Witch60x60</string>
+				<string>AppIcon-WitchMinimal60x60</string>
 			</array>
 			<key>CFBundleIconName</key>
-			<string>AppIcon-Witch</string>
+			<string>AppIcon-WitchMinimal</string>
 		</dict>
 	</dict>
 	<key>CFBundleIcons~ipad</key>
 	<dict>
+		<key>CFBundleAlternateIcons</key>
+		<dict>
+			<key>AppIcon-WitchClassic</key>
+			<dict>
+				<key>CFBundleIconFiles</key>
+				<array>
+					<string>AppIcon-WitchClassic60x60</string>
+					<string>AppIcon-WitchClassic76x76</string>
+				</array>
+			</dict>
+		</dict>
 		<key>CFBundlePrimaryIcon</key>
 		<dict>
 			<key>CFBundleIconFiles</key>
 			<array>
-				<string>AppIcon-Witch60x60</string>
-				<string>AppIcon-Witch76x76</string>
+				<string>AppIcon-WitchMinimal60x60</string>
+				<string>AppIcon-WitchMinimal76x76</string>
 			</array>
 			<key>CFBundleIconName</key>
-			<string>AppIcon-Witch</string>
+			<string>AppIcon-WitchMinimal</string>
 		</dict>
 	</dict>
 	<key>CFBundleIdentifier</key>
@@ -107,7 +128,7 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.0.5</string>
+	<string>0.2.0</string>
 	<key>CFBundleSignature</key>
 	<string>????</string>
 	<key>CFBundleURLTypes</key>
@@ -221,7 +242,7 @@
 		</dict>
 	</array>
 	<key>CFBundleVersion</key>
-	<string>0.0.5</string>
+	<string>0.2.0</string>
 	<key>GCSupportedGameControllers</key>
 	<array>
 		<dict>
@@ -259,6 +280,8 @@
 	<string>Witch uses the local network to find AltServer, LAN servers, and the device's RemotePairing service for Built-in StikJIT.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Witch uses the microphone to enable support for voice chat mods.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>Witch uses your photo library so you can choose a skin image.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
@@ -300,8 +323,11 @@
 	</array>
 	<key>UIFileSharingEnabled</key>
 	<true/>
-	<key>UILaunchStoryboardName</key>
-	<string>LaunchScreen</string>
+	<key>UILaunchScreen</key>
+	<dict>
+		<key>UIColorName</key>
+		<string>LaunchBackground</string>
+	</dict>
 	<key>UIRequiredDeviceCapabilities</key>
 	<array>
 		<string>arm64</string>

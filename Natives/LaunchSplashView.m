@@ -137,7 +137,9 @@ static const CFTimeInterval kWordmarkRevealDuration = 0.5;
 // ink (text + logo + border), and accent (progress fill). The custom splash
 // media, when present, still draws above the base color.
 - (void)applyThemeColorsToBackground {
-    UIColor *bg = ThemeManager.shared.contentBackgroundColor ?: UIColor.blackColor;
+    // Keep the splash opaque even when Liquid Glass makes content screens
+    // transparent; custom splash media is drawn above this base color.
+    UIColor *bg = ThemeManager.shared.backgroundColor ?: UIColor.blackColor;
     self.backgroundColor = bg;
 }
 
@@ -269,12 +271,12 @@ static const CFTimeInterval kWordmarkRevealDuration = 0.5;
     [NSLayoutConstraint activateConstraints:@[
         [self.markImageView.centerYAnchor constraintEqualToAnchor:self.brandRow.centerYAnchor],
         [self.markImageView.leadingAnchor constraintEqualToAnchor:self.brandRow.leadingAnchor],
-        [self.markImageView.heightAnchor constraintEqualToConstant:38.0],
+        [self.markImageView.heightAnchor constraintEqualToConstant:20.0],
         // Pin the width to the intrinsic aspect, otherwise the image view
         // keeps its intrinsic (huge) width and the glyph floats mid-row.
         [self.markImageView.widthAnchor constraintEqualToAnchor:self.markImageView.heightAnchor multiplier:markRatio],
         [self.wordmarkImageView.centerYAnchor constraintEqualToAnchor:self.brandRow.centerYAnchor],
-        [self.wordmarkImageView.leadingAnchor constraintEqualToAnchor:self.markImageView.trailingAnchor constant:12.0],
+        [self.wordmarkImageView.leadingAnchor constraintEqualToAnchor:self.markImageView.trailingAnchor constant:8.0],
         [self.wordmarkImageView.heightAnchor constraintEqualToConstant:wordH],
         [self.wordmarkImageView.widthAnchor constraintEqualToConstant:wordH * ratio],
     ]];

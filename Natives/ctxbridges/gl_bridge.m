@@ -22,6 +22,52 @@ static egl_library handle;
 static void* ltw_handle;
 static void* g_mgl_handle = NULL;  // MobileGL handle for direct GL resolution
 
+// SimpleFPEWrapper lifecycle. The wrapper exports eglMakeCurrent/eglSwapBuffers
+// itself; the bridge must call those (not the backend's) so batched immediate
+// geometry is submitted before the context switches or the frame is presented.
+static void* g_sfpew_handle = NULL;
+static PFNEGLMAKECURRENTPROC g_sfpew_make_current = NULL;
+static PFNEGLSWAPBUFFERSPROC g_sfpew_swap_buffers = NULL;
+
+bool PLSimpleFPELoad(void) {
+    static bool attempted = false;
+    if (attempted) {
+        return g_sfpew_make_current != NULL && g_sfpew_swap_buffers != NULL;
+    }
+    attempted = true;
+
+    const char *eglPath = getenv("SFPEW_EGL");
+    if (!eglPath || eglPath[0] == '\0') {
+        return false;
+    }
+    NSString *wrapperPath = [NSBundle.mainBundle.privateFrameworksPath
+        stringByAppendingPathComponent:@ RENDERER_NAME_SIMPLEFPE];
+    g_sfpew_handle = dlopen(wrapperPath.UTF8String, RTLD_LAZY | RTLD_GLOBAL);
+    if (!g_sfpew_handle) {
+        NSLog(@"[SimpleFPE] dlopen %@ failed: %s", wrapperPath, dlerror());
+        return false;
+    }
+    g_sfpew_make_current = (PFNEGLMAKECURRENTPROC)dlsym(g_sfpew_handle, "eglMakeCurrent");
+    g_sfpew_swap_buffers = (PFNEGLSWAPBUFFERSPROC)dlsym(g_sfpew_handle, "eglSwapBuffers");
+    if (!g_sfpew_make_current || !g_sfpew_swap_buffers) {
+        NSLog(@"[SimpleFPE] wrapper is missing eglMakeCurrent/eglSwapBuffers");
+        return false;
+    }
+    NSLog(@"[SimpleFPE] lifecycle hooks loaded (SFPEW_EGL=%s)", eglPath);
+    return true;
+}
+
+EGLBoolean PLSimpleFPEMakeCurrent(EGLDisplay dpy, EGLSurface draw,
+                                  EGLSurface read, EGLContext ctx) {
+    if (!g_sfpew_make_current && !PLSimpleFPELoad()) return EGL_FALSE;
+    return g_sfpew_make_current(dpy, draw, read, ctx);
+}
+
+EGLBoolean PLSimpleFPESwapBuffers(EGLDisplay dpy, EGLSurface surface) {
+    if (!g_sfpew_swap_buffers && !PLSimpleFPELoad()) return EGL_FALSE;
+    return g_sfpew_swap_buffers(dpy, surface);
+}
+
 // MTLCompileOptions.mathMode / mathFloatingPointFunctions exist only on
 // iOS 18+. ANGLE binaries built with minos 18+ call setMathMode: unconditionally
 // (the @available guard compiles out), which raises NSInvalidArgumentException
@@ -64,6 +110,14 @@ static void installMetalMathModeCompat(void) {
             }
         }
     }
+}
+
+// Exported for egl_bridge.m: gl4es's constructor now initializes the Metal
+// ANGLE display during the renderer preload (GetHardwareExtensions' pbuffer
+// probe), so the iOS <18 math-mode compat must be installed before that
+// eglInitialize, not only from gl_init().
+void PLInstallMetalMathModeCompat(void) {
+    installMetalMathModeCompat();
 }
 
 // dlopen with a one-line success/failure log. ANGLE/MoltenVK/MobileGL
@@ -112,6 +166,20 @@ static BOOL EGLRenderLogEnabled(void) {
     return enabled;
 }
 
+// Destructive present calibration (paints the default framebuffer magenta and
+// leaves the app clear colour changed for several seconds). Must never run
+// just because render logging is enabled; it is explicit opt-in only.
+static BOOL EGLPresentTestEnabled(void) {
+    static BOOL checked = NO;
+    static BOOL enabled = NO;
+    if (!checked) {
+        checked = YES;
+        const char *v = getenv("AMETHYST_PRESENT_TEST");
+        enabled = (v && v[0] == '1');
+    }
+    return enabled;
+}
+
 static void* resolve_egl(void* from, void* fallback, const char* name) {
     void* fn = from ? dlsym(from, name) : NULL;
     if (!fn && fallback && fallback != from) fn = dlsym(fallback, name);
@@ -148,6 +216,72 @@ void* PLResolveGLEntryPreferred(const char* name) {
 // the EGL/GLES instance that created the current context (fence calls then
 // fail with "no context"). eglGetProcAddress() of the active EGL always
 // returns the entry point of the instance that owns the context.
+void* g_gl4esEglHandle = NULL;  // Metal EGL image used by the GL4ES renderer
+
+// GL4ES's prebuilt Apple binary resolves every entry point lazily with
+// dlsym(RTLD_NEXT). libgl4es links the shared ANGLE framework pair as
+// dependencies, so that lookup can hand out the Vulkan libGLESv2 instance —
+// which does not own the current EGL context. Calls then run on an ANGLE
+// instance without a context and FBO queries return 0 (Minecraft 1.12.2:
+// "glCheckFramebufferStatus returned unknown status:0").
+// Route GL4ES's lookups through the EGL implementation that created the
+// context instead: EGL names from the Metal EGL image, GL names from its
+// eglGetProcAddress.
+// Exported for ctxbridges/gl_sync_shim.m, which interposes dlsym() inside
+// libgl4es so the raw dlsym(RTLD_NEXT, "gl...") paths are covered too.
+void* PLResolveGL4ESEntry(const char* name) {
+    if (!name) return NULL;
+    if (strncmp(name, "egl", 3) == 0) {
+        if (!g_gl4esEglHandle) {
+            // Safety net for lookups that fire before pojavInitOpenGL
+            // publishes the handle: RTLD_NOLOAD only returns the image that is
+            // already loaded, it never loads a second copy.
+            static BOOL tried = NO;
+            if (!tried) {
+                tried = YES;
+                NSString* fw = NSBundle.mainBundle.privateFrameworksPath;
+                g_gl4esEglHandle = dlopen([fw stringByAppendingPathComponent:@"libEGL_angle_metal"].UTF8String,
+                                          RTLD_LAZY | RTLD_NOLOAD);
+                if (g_gl4esEglHandle) {
+                    NSLog(@"[EGLBridge] GL4ES EGL handle recovered late via RTLD_NOLOAD");
+                }
+            }
+        }
+        if (g_gl4esEglHandle) {
+            void* fn = dlsym(g_gl4esEglHandle, name);
+            if (fn) return fn;
+        }
+        // Never hand back NULL for an EGL name: gl4es calls each pointer right
+        // after LOAD_EGL (GetHardwareExtensions) and a NULL call is the
+        // "Fatal signal 11 pc=0x0" crash. The Metal ANGLE pair is RTLD_GLOBAL,
+        // so RTLD_DEFAULT resolves it even when the handle is missing.
+        return dlsym(RTLD_DEFAULT, name);
+    }
+    void* fn = PLResolveGLEntryPreferred(name);
+    if (fn) return fn;
+
+    // initialize_gl4es -> GetHardwareExtensions runs from the renderer preload,
+    // before gl_init() fills handle.eglGetProcAddress. It creates its own EGL
+    // pbuffer context (eglGetDisplay/eglInitialize/eglCreateContext/
+    // eglMakeCurrent) through the egl* branch above, so its GL lookups must be
+    // served by that same Metal EGL. Falling through to dlsym() would hand out
+    // another image's entry point: the dlsym interposer calls the real dlsym
+    // from this app image, so RTLD_NEXT no longer starts at libgl4es (the
+    // construction-time probe then hits Apple's OpenGLES, which has no current
+    // context and returns NULL -> strstr(NULL) crash in GetHardwareExtensions).
+    static void* (*metal_get_proc)(const char*) = NULL;
+    static BOOL triedProc = NO;
+    if (!triedProc && g_gl4esEglHandle) {
+        triedProc = YES;
+        metal_get_proc = (void* (*)(const char*))dlsym(g_gl4esEglHandle, "eglGetProcAddress");
+        Dl_info eglInfo;
+        const char *eglImage = (dladdr(g_gl4esEglHandle, &eglInfo) && eglInfo.dli_fname)
+            ? eglInfo.dli_fname : "active ANGLE EGL";
+        NSLog(@"[EGLBridge] GL4ES pre-init GL lookups -> %s eglGetProcAddress (%p)", eglImage, metal_get_proc);
+    }
+    return metal_get_proc ? metal_get_proc(name) : NULL;
+}
+
 void* PLResolveGLEntry(const char* name) {
     if (!name) return NULL;
     void* fn = resolve_gl(name);
@@ -339,28 +473,70 @@ void dlsym_EGL() {
             return;
         }
     } else if ([@ RENDERER_NAME_GL4ES isEqualToString:renderer]) {
-        // GL4ES renders through the private Metal ANGLE build. That libEGL was
-        // linked with ANGLE_CUSTOM_DISPATCH_LIBRARY=libGLESv2_angle_metal.dylib
-        // and loads the companion directly from Frameworks/, so do NOT route it
-        // through tinygl4angle (which links the shared Vulkan framework pair).
-        dl_handle = checked_dlopen([fwPath stringByAppendingPathComponent:@"libEGL_angle_metal"],
-                                   RTLD_LAZY | RTLD_GLOBAL, "libEGL_angle_metal (GL4ES Metal)");
-        if (!dl_handle) {
-            NSLog(@"[EGLBridge] GL4ES Metal EGL missing; falling back to tinygl4angle/Vulkan");
-            dl_handle = dlopen("@rpath/libtinygl4angle.dylib", RTLD_GLOBAL);
-            if (!dl_handle) dl_handle = dlopen([fwPath stringByAppendingPathComponent:@"libtinygl4angle.dylib"].UTF8String, RTLD_LAZY | RTLD_GLOBAL);
-        }
-        if (!dl_handle) {
-            dl_handle = dlopen("@rpath/libEGL.framework/libEGL", RTLD_LOCAL);
+        // GL4ES (like TinyANGLE) can run on either ANGLE backend, Metal or
+        // Vulkan. pojavInitOpenGL pre-loads the selected EGL pair and
+        // publishes it in g_gl4esEglHandle before the renderer is dlopened
+        // (its constructor queries GL through that same image). Reuse that
+        // handle here: force-loading libEGL_angle_metal would split EGL state
+        // from the GLES companion whenever a different pair was selected.
+        if (g_gl4esEglHandle) {
+            dl_handle = g_gl4esEglHandle;
+            NSLog(@"[EGLBridge] GL4ES reusing preloaded ANGLE EGL (%p)", dl_handle);
+        } else {
+            // Fallback: the private Metal ANGLE build linked with
+            // ANGLE_CUSTOM_DISPATCH_LIBRARY=libGLESv2_angle_metal.dylib. It
+            // loads that companion directly from Frameworks/, so do NOT route
+            // it through tinygl4angle (which links the shared framework pair).
+            dl_handle = checked_dlopen([fwPath stringByAppendingPathComponent:@"libEGL_angle_metal"],
+                                       RTLD_LAZY | RTLD_GLOBAL, "libEGL_angle_metal (GL4ES Metal)");
+            if (!dl_handle) {
+                NSLog(@"[EGLBridge] GL4ES Metal EGL missing; falling back to tinygl4angle/Vulkan");
+                dl_handle = dlopen("@rpath/libtinygl4angle.dylib", RTLD_GLOBAL);
+                if (!dl_handle) dl_handle = dlopen([fwPath stringByAppendingPathComponent:@"libtinygl4angle.dylib"].UTF8String, RTLD_LAZY | RTLD_GLOBAL);
+            }
+            if (!dl_handle) {
+                dl_handle = dlopen("@rpath/libEGL.framework/libEGL", RTLD_LOCAL);
+            }
         }
         if (!dl_handle) {
             NSLog(@"EGLBridge: Failed to load EGL library for GL4ES");
             return;
         }
+        g_gl4esEglHandle = dl_handle;
+        // set_getprocaddress() is gl4es' own hook (src/gl/init.c): once set,
+        // proc_address() routes every lookup through it instead of
+        // dlsym(RTLD_NEXT). Resolve it from the GL4ES image itself so a
+        // different gl4es build (e.g. MobileGlues' bundled copy) is never
+        // picked up. libgl4es is preloaded by pojavInitOpenGL.
+        void* gl4es = dlopen([NSString stringWithFormat:@"@rpath/%@", renderer].UTF8String,
+                             RTLD_LAZY | RTLD_NOLOAD);
+        void (*setProcAddress)(void* (*)(const char*)) = gl4es
+            ? (void (*)(void* (*)(const char*)))dlsym(gl4es, "set_getprocaddress")
+            : NULL;
+        if (!setProcAddress) {
+            setProcAddress = (void (*)(void* (*)(const char*)))dlsym(RTLD_DEFAULT, "set_getprocaddress");
+        }
+        if (setProcAddress) {
+            Dl_info eglInfo;
+            const char *eglImage = (dladdr(dl_handle, &eglInfo) && eglInfo.dli_fname)
+                ? eglInfo.dli_fname : "active ANGLE EGL";
+            setProcAddress(PLResolveGL4ESEntry);
+            NSLog(@"[EGLBridge] GL4ES proc_address routed through %s", eglImage);
+        } else {
+            NSLog(@"[EGLBridge] GL4ES set_getprocaddress not found (dlsym interposer only)");
+        }
     } else {
-        // MTL_ANGLE (legacy tinygl4angle) and any other non-ANGLE renderer.
-        dl_handle = dlopen("@rpath/libtinygl4angle.dylib", RTLD_GLOBAL);
-        if (!dl_handle) dl_handle = dlopen([fwPath stringByAppendingPathComponent:@"libtinygl4angle.dylib"].UTF8String, RTLD_LAZY | RTLD_GLOBAL);
+        // MTL_ANGLE (TinyANGLE) and any other non-ANGLE renderer. When the
+        // "ANGLE Backend" setting is metal, load the Metal variant of the
+        // binary (libtinygl4angle_metal links the Metal pair instead of the
+        // canonical Vulkan pair); TinyANGLE resolves most GL entry points
+        // through dlsym(RTLD_DEFAULT), and the Metal pair is pre-loaded
+        // first by JavaLauncher/PLPreloadTinyAngleBackend, so Metal stays
+        // ahead of the canonical Vulkan framework in the global scope.
+        NSString *angleLibName = [PLAngleBackend() isEqualToString:@"vulkan"]
+            ? @"libtinygl4angle.dylib" : @"libtinygl4angle_metal.dylib";
+        dl_handle = dlopen([fwPath stringByAppendingPathComponent:angleLibName].UTF8String, RTLD_GLOBAL);
+        if (!dl_handle) dl_handle = dlopen([NSString stringWithFormat:@"@rpath/%@", angleLibName].UTF8String, RTLD_LAZY | RTLD_GLOBAL);
         if (!dl_handle) {
             dl_handle = dlopen("@rpath/libEGL.framework/libEGL", RTLD_LOCAL);
         }
@@ -423,6 +599,16 @@ void dlsym_EGL() {
         // Resolve eglGetProcAddress from MobileGL so GL lookups go through its dispatch.
         handle.eglGetProcAddress = dlsym(mgl_handle, "eglGetProcAddress");
         if (!handle.eglGetProcAddress) handle.eglGetProcAddress = dlsym(dl_handle, "eglGetProcAddress");
+    }
+
+    // SimpleFPEWrapper is renderer-agnostic. Only the lifecycle entry points
+    // move to the wrapper: it drains batched immediate geometry before the
+    // context changes or the frame is presented. Context creation, surface
+    // creation and GL resolution stay on the native backend.
+    if (PLSimpleFPELoad()) {
+        handle.eglMakeCurrent = PLSimpleFPEMakeCurrent;
+        handle.eglSwapBuffers = PLSimpleFPESwapBuffers;
+        NSLog(@"[EGLBridge] SimpleFPEWrapper EGL lifecycle hooked");
     }
 }
 
@@ -958,6 +1144,12 @@ gl_render_window_t* gl_init_context(gl_render_window_t *share) {
     NSString *renderer = NSProcessInfo.processInfo.environment[@"AMETHYST_RENDERER"];
     BOOL angleDesktopGL = [renderer isEqualToString:@ RENDERER_NAME_MTL_ANGLE];
 
+    if (share && !share->surface) {
+        NSLog(@"[EGLBridge] gl_init_context: shared context requested but sharer has no surface");
+        free(bundle);
+        return NULL;
+    }
+
     const EGLint attribs[] = {
         EGL_RED_SIZE, 8,
         EGL_GREEN_SIZE, 8,
@@ -1032,6 +1224,28 @@ gl_render_window_t* gl_init_context(gl_render_window_t *share) {
     }
     if (!bindResult) NSLog(@"[EGLBridge] bind failed: %p\n", handle.eglGetError());
 
+    if (share) {
+        // Forge 1.12's SplashProgress creates a SharedDrawable while the main
+        // window surface is still current on the client thread. ANGLE allows a
+        // surface to be current on only one thread (libANGLE validationEGL.cpp:
+        // "Surface can only be current on one thread"), and a second
+        // eglCreateWindowSurface on the same CAMetalLayer fails with
+        // EGL_BAD_ALLOC (0x3003). Desktop LWJGL2 gets away with it because
+        // WGL/GLX/NSGL allow one drawable to be bound to different contexts on
+        // different threads; ANGLE does not. Give the shared context its own
+        // pbuffer instead: the client thread only uploads textures and compiles
+        // shaders while mods load, it never swaps buffers.
+        bundle->config = share->config;
+        const EGLint pb_attribs[] = { EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE };
+        bundle->surface = handle.eglCreatePbufferSurface(g_EglDisplay, bundle->config, pb_attribs);
+        if (!bundle->surface) {
+            NSLog(@"[EGLBridge] eglCreatePbufferSurface failed for shared context: 0x%x", handle.eglGetError());
+            free(bundle);
+            return NULL;
+        }
+        NSLog(@"[EGLBridge] gl_init_context: shared context on pbuffer surface=%p (window surface=%p stays with splash thread)",
+              (void*)bundle->surface, (void*)share->surface);
+    } else {
     CALayer *layer = SurfaceViewController.surface.layer;
     // Safety net for ANGLE's iOS WSI (mirrors GameSurfaceView): the layer must
     // be a CAMetalLayer with BGRA8 + framebufferOnly=NO + non-zero drawableSize
@@ -1152,6 +1366,8 @@ gl_render_window_t* gl_init_context(gl_render_window_t *share) {
     }
     }
 
+    }
+
     const EGLint ctx_attribs[] = {
         EGL_CONTEXT_CLIENT_VERSION, 3,
         EGL_NONE
@@ -1241,13 +1457,16 @@ static void diag_dump_gl_state(int swapCount) {
     typedef void (*glGetIntegervFn)(unsigned int, int *);
     typedef unsigned char (*glIsEnabledFn)(unsigned int);
     typedef unsigned int (*glGetErrorFn)(void);
+    typedef unsigned int (*glCheckFramebufferStatusFn)(unsigned int);
     static glGetIntegervFn getIntegerv = NULL;
     static glIsEnabledFn isEnabled = NULL;
     static glGetErrorFn getError = NULL;
+    static glCheckFramebufferStatusFn checkFramebufferStatus = NULL;
     if (!getIntegerv) {
         getIntegerv = (glGetIntegervFn)resolve_gl("glGetIntegerv");
         isEnabled = (glIsEnabledFn)resolve_gl("glIsEnabled");
         getError = (glGetErrorFn)resolve_gl("glGetError");
+        checkFramebufferStatus = (glCheckFramebufferStatusFn)resolve_gl("glCheckFramebufferStatus");
     }
     if (!getIntegerv) {
         NSLog(@"EGLBridge: [state #%d] no glGetIntegerv", swapCount);
@@ -1283,12 +1502,13 @@ static void diag_dump_gl_state(int swapCount) {
         }
         activeTexture((unsigned int)(activeTex > 0 ? activeTex : 0x84C0));
     }
-    NSLog(@"EGLBridge: [state #%d] viewport=%d,%d %dx%d scissor=%d,%d %dx%d scissorTest=%d blend=%d depthTest=%d depthMask=%d cull=%d drawFB=%d readFB=%d readBuf=0x%x prog=%d vao=%d activeTex=0x%x tex2D=[%d,%d,%d,%d] err=0x%x",
+    NSLog(@"EGLBridge: [state #%d] viewport=%d,%d %dx%d scissor=%d,%d %dx%d scissorTest=%d blend=%d depthTest=%d depthMask=%d cull=%d drawFB=%d readFB=%d readBuf=0x%x prog=%d vao=%d activeTex=0x%x tex2D=[%d,%d,%d,%d] err=0x%x fbStatus=0x%x",
           swapCount, vp[0], vp[1], vp[2], vp[3], sc[0], sc[1], sc[2], sc[3],
           scissorTest, blend, depthTest, depthMask, cullFace, drawFB, readFB,
           (unsigned int)readBuf, prog, vao, (unsigned int)activeTex,
           texUnits[0], texUnits[1], texUnits[2], texUnits[3],
-          getError ? getError() : 0);
+          getError ? getError() : 0,
+          checkFramebufferStatus ? checkFramebufferStatus(0x8D40 /*GL_FRAMEBUFFER*/) : 0);
 
     // The GUI is drawn from separate buffers in MC 26; bindings of the colour
     // write mask tell us if a pass left colour writing disabled.
@@ -1296,6 +1516,14 @@ static void diag_dump_gl_state(int swapCount) {
     getIntegerv(0x0C23 /*GL_COLOR_WRITEMASK*/, colorMask);
     NSLog(@"EGLBridge: [state #%d] colorMask=%d,%d,%d,%d", swapCount,
           colorMask[0], colorMask[1], colorMask[2], colorMask[3]);
+}
+
+// Force the GLES command stream to complete before probing pixel content.
+static void diag_finish(void) {
+    typedef void (*glFinishFn)(void);
+    static glFinishFn finish = NULL;
+    if (!finish) finish = (glFinishFn)resolve_gl("glFinish");
+    if (finish) finish();
 }
 
 static void diag_read_pixels(EGLint w, EGLint h) {
@@ -1321,6 +1549,8 @@ static void diag_read_pixels(EGLint w, EGLint h) {
         NSLog(@"EGLBridge: [readback] no glReadPixels");
         return;
     }
+    // Readback must see the finished frame, not queued GLES commands.
+    diag_finish();
     // 5x3 grid (coords in each tag): menu/loading content can occupy any
     // band — the old 3 fixed points only ever saw splash corners + center.
     const int cols = 5, rows = 3;
@@ -1374,10 +1604,276 @@ static void diag_read_pixels(EGLint w, EGLint h) {
     }
 }
 
+// Staged, eye-visible calibration of the presentation path. Readbacks kept
+// disagreeing with GL logic (a raw magenta clear on FB0 read back the old
+// pixels), so each stage makes the PHYSICAL screen carry the answer:
+//   #120: paint FB0 magenta raw, bind READ/DRAW FF0 first, verify the clear
+//         colour was accepted, and deliberately LEAVE it set. Every following
+//         game frame-start clear(16640) re-uses it, so the screen must show
+//         magenta if FB0 writes reach the drawable and present is alive.
+//   #121/#129/#480: read FB0 back (does magenta live in the drawable?).
+//   #700..#1090: raw glBlitFramebuffer FBO4 (game menu target) -> FB0, top
+//         band. Screen: sky-blue band over magenta = both present and FBO4
+//         content are fine and only the game's own composite draw is lost.
+//   #802: restore the pre-test clear colour (screen returns to dark blue).
+//   #800/#1200: readbacks around the restore.
+// All calls are raw ANGLE (bypass gl4es' own caches on purpose); errors are
+// drained so later frames never see our probes.
+static void diag_present_test(int swapCount, EGLint w, EGLint h) {
+    if (w <= 0 || h <= 0) return;
+    typedef void (*glClearColorFn)(float, float, float, float);
+    typedef void (*glClearFn)(unsigned int);
+    typedef void (*glGetFloatvFn)(unsigned int, float *);
+    typedef void (*glGetIntegervFn)(unsigned int, int *);
+    typedef void (*glReadPixelsFn)(int, int, int, int, unsigned int, unsigned int, void *);
+    typedef unsigned int (*glGetErrorFn)(void);
+    typedef void (*glFinishFn)(void);
+    typedef void (*glBindFramebufferFn)(unsigned int, unsigned int);
+    typedef void (*glBlitFramebufferFn)(int, int, int, int, int, int, int, int, unsigned int, unsigned int);
+    typedef void (*glGetTexLevelParameterivFn)(unsigned int, int, unsigned int, int *);
+    static glClearColorFn clearColor = NULL;
+    static glClearFn clear = NULL;
+    static glGetFloatvFn getFloatv = NULL;
+    static glGetIntegervFn getIntegerv = NULL;
+    static glReadPixelsFn readPixels = NULL;
+    static glGetErrorFn getError = NULL;
+    static glFinishFn finish = NULL;
+    static glBindFramebufferFn bindFB = NULL;
+    static glBlitFramebufferFn blitFB = NULL;
+    static glGetTexLevelParameterivFn texLevelParam = NULL;
+    static float savedClear[4] = { 0.0f, 0.0625f, 0.125f, 1.0f };
+    static BOOL haveSavedClear = NO;
+    if (!clearColor) {
+        clearColor = (glClearColorFn)resolve_gl("glClearColor");
+        clear = (glClearFn)resolve_gl("glClear");
+        getFloatv = (glGetFloatvFn)resolve_gl("glGetFloatv");
+        getIntegerv = (glGetIntegervFn)resolve_gl("glGetIntegerv");
+        readPixels = (glReadPixelsFn)resolve_gl("glReadPixels");
+        getError = (glGetErrorFn)resolve_gl("glGetError");
+        finish = (glFinishFn)resolve_gl("glFinish");
+        bindFB = (glBindFramebufferFn)resolve_gl("glBindFramebuffer");
+        blitFB = (glBlitFramebufferFn)resolve_gl("glBlitFramebuffer");
+        texLevelParam = (glGetTexLevelParameterivFn)resolve_gl("glGetTexLevelParameteriv");
+    }
+    if (!clearColor || !clear || !readPixels || !getIntegerv || !bindFB) return;
+    const int cx = (int)(w / 2), cy = (int)(h / 2);
+
+    // Keep the magenta calibration alive: re-assert every swap before the
+    // game's next frame-start clear would read this state back.
+    if (swapCount >= 121 && swapCount <= 480) clearColor(1.0f, 0.0f, 1.0f, 1.0f);
+
+    if (swapCount == 120) {
+        int drawFB = -1, readFB = -1;
+        getIntegerv(0x8CA6 /*GL_DRAW_FRAMEBUFFER_BINDING*/, &drawFB);
+        getIntegerv(0x8CAA /*GL_READ_FRAMEBUFFER_BINDING*/, &readFB);
+        float beforeSet[4] = { -1.0f, -1.0f, -1.0f, -1.0f };
+        if (getFloatv) {
+            getFloatv(0x0C22 /*GL_COLOR_CLEAR_VALUE*/, beforeSet);
+            memcpy(savedClear, beforeSet, sizeof(savedClear));
+            haveSavedClear = YES;
+        }
+        clearColor(1.0f, 0.0f, 1.0f, 1.0f);
+        float afterSet[4] = { -1.0f, -1.0f, -1.0f, -1.0f };
+        if (getFloatv) getFloatv(0x0C22, afterSet);
+        bindFB(0x8CA8 /*GL_READ_FRAMEBUFFER*/, 0);
+        bindFB(0x8CA9 /*GL_DRAW_FRAMEBUFFER*/, 0);
+        clear(0x4000 /*GL_COLOR_BUFFER_BIT*/);
+        if (finish) finish();
+        unsigned char c[4] = { 0xAB, 0xCD, 0xEF, 0x12 };
+        unsigned char k[4] = { 0xAB, 0xCD, 0xEF, 0x12 };
+        readPixels(cx, cy, 1, 1, 0x1908 /*GL_RGBA*/, 0x1401 /*GL_UNSIGNED_BYTE*/, c);
+        readPixels(2, 2, 1, 1, 0x1908, 0x1401, k);
+        NSLog(@"EGLBridge: [present-test #120] size=%dx%d drawFB=%d readFB=%d clearBefore=(%.3f,%.3f,%.3f,%.3f) afterSet=(%.3f,%.3f,%.3f,%.3f) center=%u,%u,%u,%u corner=%u,%u,%u,%u err=0x%x => screen MAGENTA from here",
+              w, h, drawFB, readFB,
+              beforeSet[0], beforeSet[1], beforeSet[2], beforeSet[3],
+              afterSet[0], afterSet[1], afterSet[2], afterSet[3],
+              c[0], c[1], c[2], c[3], k[0], k[1], k[2], k[3],
+              getError ? getError() : 0);
+        // Keep magenta set on purpose: the next game frame-start clear reuses it.
+        return;
+    }
+
+    if (swapCount == 121 || swapCount == 129 || swapCount == 480 ||
+        swapCount == 800 || swapCount == 802 || swapCount == 1200) {
+        bindFB(0x8CA8 /*GL_READ_FRAMEBUFFER*/, 0);
+        bindFB(0x8CA9 /*GL_DRAW_FRAMEBUFFER*/, 0);
+        unsigned char c[4] = { 0xAB, 0xCD, 0xEF, 0x12 };
+        unsigned char k[4] = { 0xAB, 0xCD, 0xEF, 0x12 };
+        readPixels(cx, cy, 1, 1, 0x1908, 0x1401, c);
+        readPixels(2, 2, 1, 1, 0x1908, 0x1401, k);
+        float now[4] = { -1.0f, -1.0f, -1.0f, -1.0f };
+        if (getFloatv) getFloatv(0x0C22, now);
+        NSLog(@"EGLBridge: [present-test #%d] center=%u,%u,%u,%u corner=%u,%u,%u,%u clearColorNow=(%.3f,%.3f,%.3f,%.3f) err=0x%x",
+              swapCount, c[0], c[1], c[2], c[3], k[0], k[1], k[2], k[3],
+              now[0], now[1], now[2], now[3], getError ? getError() : 0);
+        if (swapCount == 802 && haveSavedClear) {
+            clearColor(savedClear[0], savedClear[1], savedClear[2], savedClear[3]);
+            NSLog(@"EGLBridge: [present-test #802] clear colour restored to (%.3f,%.3f,%.3f,%.3f)",
+                  savedClear[0], savedClear[1], savedClear[2], savedClear[3]);
+        }
+        if (getError) while (getError() != 0) {}
+        return;
+    }
+
+    if (swapCount >= 700 && swapCount <= 1090 && blitFB) {
+        // FBO4 is the game's menu target (panorama verified there by readback).
+        int boundTex = 0;
+        getIntegerv(0x8069 /*GL_TEXTURE_BINDING_2D*/, &boundTex);
+        int texW = -1, texH = -1;
+        if (boundTex && texLevelParam) {
+            texLevelParam(0x0DE1 /*GL_TEXTURE_2D*/, 0, 0x1000 /*GL_TEXTURE_WIDTH*/, &texW);
+            texLevelParam(0x0DE1, 0, 0x1001 /*GL_TEXTURE_HEIGHT*/, &texH);
+        }
+        int srcY0 = (texH >= (int)h) ? (texH - (int)h) : 0;
+        bindFB(0x8CA8, 4);
+        unsigned char src[4] = { 0xAB, 0xCD, 0xEF, 0x12 };
+        readPixels(cx, srcY0 + cy, 1, 1, 0x1908, 0x1401, src);
+        bindFB(0x8CA9, 0);
+        blitFB(0, srcY0, (int)w, srcY0 + (int)h, 0, 0, (int)w, (int)h,
+               0x4000 /*GL_COLOR_BUFFER_BIT*/, 0x2600 /*GL_NEAREST*/);
+        unsigned int blitErr = getError ? getError() : 0;
+        bindFB(0x8CA8, 0);
+        if (finish) finish();
+        unsigned char dc[4] = { 0xAB, 0xCD, 0xEF, 0x12 };
+        unsigned char dk[4] = { 0xAB, 0xCD, 0xEF, 0x12 };
+        readPixels(cx, cy, 1, 1, 0x1908, 0x1401, dc);
+        readPixels(2, 2, 1, 1, 0x1908, 0x1401, dk);
+        if (swapCount == 700 || swapCount == 701)
+            NSLog(@"EGLBridge: [present-test #%d] blit fbo4->fb0 tex=%d %dx%d srcY0=%d srcSample=%u,%u,%u,%u blitErr=0x%x dstCenter=%u,%u,%u,%u dstCorner=%u,%u,%u,%u",
+                  swapCount, boundTex, texW, texH, srcY0,
+                  src[0], src[1], src[2], src[3], blitErr,
+                  dc[0], dc[1], dc[2], dc[3], dk[0], dk[1], dk[2], dk[3]);
+        if (getError) while (getError() != 0) {}
+        return;
+    }
+}
+
+// Encode the frame that is about to be presented as a base64 PNG in the log.
+// A user screenshot alone cannot tell "game draws a dark frame" from "present
+// shows the wrong buffer"; the raw FB0 readback can.
+static void diag_dump_thumbnail(int swapCount) {
+    typedef void (*glReadPixelsFn)(int, int, int, int, unsigned int, unsigned int, void *);
+    typedef unsigned int (*glGetErrorFn)(void);
+    static glReadPixelsFn readPixels = NULL;
+    static glGetErrorFn getError = NULL;
+    if (!readPixels) {
+        readPixels = (glReadPixelsFn)resolve_gl("glReadPixels");
+        getError = (glGetErrorFn)resolve_gl("glGetError");
+    }
+    if (!readPixels || !currentBundle) return;
+    EGLint w = 0, h = 0;
+    handle.eglQuerySurface(g_EglDisplay, currentBundle->gl.surface, EGL_WIDTH, &w);
+    handle.eglQuerySurface(g_EglDisplay, currentBundle->gl.surface, EGL_HEIGHT, &h);
+    if (w <= 0 || h <= 0) return;
+    unsigned char *full = malloc((size_t)w * (size_t)h * 4);
+    if (!full) return;
+    readPixels(0, 0, w, h, 0x1908 /*GL_RGBA*/, 0x1401 /*GL_UNSIGNED_BYTE*/, full);
+    while (getError && getError() != 0) {}
+    const int tw = 128, th = 72;
+    unsigned char *small = malloc((size_t)tw * th * 4);
+    if (!small) { free(full); return; }
+    for (int y = 0; y < th; ++y) {
+        int srcY = (int)((long long)(h - 1) - (long long)y * (h - 1) / (th - 1));
+        for (int x = 0; x < tw; ++x) {
+            int srcX = (int)((long long)x * (w - 1) / (tw - 1));
+            const unsigned char *s = full + ((size_t)srcY * (size_t)w + (size_t)srcX) * 4;
+            unsigned char *d = small + ((size_t)y * tw + (size_t)x) * 4;
+            d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; d[3] = 255;
+        }
+    }
+    free(full);
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGDataProviderRef provider = CGDataProviderCreateWithData(NULL, small, (size_t)tw * th * 4, NULL);
+    CGImageRef cg = CGImageCreate(tw, th, 8, 32, tw * 4, cs,
+                                  kCGImageAlphaNoneSkipLast | kCGBitmapByteOrderDefault,
+                                  provider, NULL, false, kCGRenderingIntentDefault);
+    NSData *png = nil;
+    if (cg) {
+        UIImage *img = [UIImage imageWithCGImage:cg];
+        png = UIImagePNGRepresentation(img);
+        CGImageRelease(cg);
+    }
+    if (provider) CGDataProviderRelease(provider);
+    CGColorSpaceRelease(cs);
+    if (!png) { free(small); return; }
+    NSString *b64 = [png base64EncodedStringWithOptions:0];
+    NSLog(@"EGLBridge: [thumb #%d] fb=%dx%d png_bytes=%lu b64_chars=%lu",
+          swapCount, (int)w, (int)h, (unsigned long)png.length, (unsigned long)b64.length);
+    const NSUInteger chunk = 4000;
+    for (NSUInteger i = 0; i < b64.length; i += chunk) {
+        NSUInteger len = MIN(chunk, b64.length - i);
+        NSLog(@"EGLBridge: [thumb #%d] %@", swapCount, [b64 substringWithRange:NSMakeRange(i, len)]);
+    }
+    free(small);
+}
+
+// UIKit/CAMetalLayer audit. The splash frame presents through the SAME EGL
+// window surface as the menu, so if present really works and the screen is
+// still black, the layer/view that EGL targets must have changed or gone
+// invisible between swap #1 and the render loop. This logs the layer pointer
+// at both points (plus window/key/hidden/opacity/geometry) so the log alone
+// tells which side is lying: GL present or the iOS view hierarchy.
+static void diag_surface_ui_state(int swapCount) {
+    if (swapCount != 1 && swapCount != 2 && swapCount != 50 &&
+        swapCount != 100 && swapCount != 300 && swapCount != 700) {
+        return;
+    }
+    GameSurfaceView *sv = SurfaceViewController.surface;
+    if (!sv) {
+        NSLog(@"EGLBridge: [ui-state #%d] SurfaceViewController.surface == nil", swapCount);
+        return;
+    }
+    CALayer *layer = sv.layer;
+    UIWindow *win = sv.window;
+    CGSize screenPt = UIScreen.mainScreen.bounds.size;
+    NSLog(@"EGLBridge: [ui-state #%d] view=%p %@ hidden=%d alpha=%.2f frame=%@ bounds=%@ window=%p %@ winHidden=%d key=%d level=%.1f screen=%.0fx%.0f",
+          swapCount, sv, NSStringFromClass(sv.class), sv.hidden, sv.alpha,
+          NSStringFromCGRect(sv.frame), NSStringFromCGRect(sv.bounds),
+          win, win ? NSStringFromClass(win.class) : @"nil",
+          win ? win.hidden : -1, win ? win.isKeyWindow : -1,
+          win ? win.windowLevel : 0.0, screenPt.width, screenPt.height);
+    int pixelFormat = -1;
+    if ([layer isKindOfClass:CAMetalLayer.class]) {
+        pixelFormat = (int)((CAMetalLayer *)layer).pixelFormat;
+    }
+    NSLog(@"EGLBridge: [ui-state #%d] layer=%p %@ superlayer=%p %@ hidden=%d opacity=%.2f bounds=%@ position=%@ drawableSize=%.0fx%.0f contentsScale=%.2f pixelFormat=%d opaque=%d",
+          swapCount, layer, NSStringFromClass(layer.class), layer.superlayer,
+          layer.superlayer ? NSStringFromClass(layer.superlayer.class) : @"nil",
+          layer.hidden, layer.opacity,
+          NSStringFromCGRect(layer.bounds), NSStringFromCGPoint(layer.position),
+          layer.contentsScale, layer.contentsScale,
+          pixelFormat, layer.opaque);
+    if ([layer isKindOfClass:CAMetalLayer.class]) {
+        CAMetalLayer *ml = (CAMetalLayer *)layer;
+        int maxDrawables = -1;
+        if ([ml respondsToSelector:@selector(maximumDrawableCount)]) {
+            maxDrawables = (int)ml.maximumDrawableCount;
+        }
+        NSLog(@"EGLBridge: [ui-state #%d] metalLayer=%p device=%p framebufferOnly=%d presentsWithTransaction=%d allowsTimeout=%d maxDrawables=%d displaySync?=n/a",
+              swapCount, ml, (__bridge void *)ml.device, ml.framebufferOnly,
+              ml.presentsWithTransaction, ml.allowsNextDrawableTimeout, maxDrawables);
+    }
+    UIView *v = sv.superview;
+    for (int i = 0; v && i < 5; i++, v = v.superview) {
+        UIColor *bg = v.backgroundColor;
+        CGFloat bgAlpha = 0.0;
+        if (bg && CGColorGetNumberOfComponents(bg.CGColor) >= 4) {
+            bgAlpha = CGColorGetAlpha(bg.CGColor);
+        }
+        NSLog(@"EGLBridge: [ui-state #%d] ancestor[%d] %@ hidden=%d alpha=%.2f frame=%@ bgAlpha=%.2f",
+              swapCount, i, NSStringFromClass(v.class), v.hidden, v.alpha,
+              NSStringFromCGRect(v.frame), bgAlpha);
+    }
+}
+
 void gl_swap_buffers() {
     if (!currentBundle) return;
     static int swapCount = 0;
     swapCount++;
+    // One finished render frame, whatever EGL backend sits underneath (TGLES,
+    // ANGLE Metal/Vulkan, GL4ES, MobileGL/MobileGlues). Counted here, not by
+    // inspecting Core Animation, so the FPS widget follows the render loop.
+    pojavNoteRenderFrame();
     // Runs on the render thread with the GL context current: keep the fence
     // entry points in LWJGL's capability table pointing at our shim (the
     // renderer does not export them, so LWJGL installs a "missing function"
@@ -1393,8 +1889,9 @@ void gl_swap_buffers() {
     tgles_ensure_attached();
     if (EGLRenderLogEnabled() &&
         (swapCount == 2 || swapCount == 3 || swapCount == 4 || swapCount == 5 ||
-         swapCount == 10 || swapCount == 20 || swapCount == 50 || swapCount == 100 ||
-         swapCount == 200 || swapCount == 300 || swapCount == 600)) {
+         swapCount == 10 || swapCount == 20 || swapCount == 50 || swapCount == 60 ||
+         swapCount == 100 || swapCount == 150 || swapCount == 200 || swapCount == 300 ||
+         swapCount == 400 || swapCount == 600)) {
         EGLint w = 0, h = 0;
         handle.eglQuerySurface(g_EglDisplay, currentBundle->gl.surface, EGL_WIDTH, &w);
         handle.eglQuerySurface(g_EglDisplay, currentBundle->gl.surface, EGL_HEIGHT, &h);
@@ -1412,15 +1909,57 @@ void gl_swap_buffers() {
         NSLog(@"EGLBridge: [readback] egl surface %dx%d before swap #%d", w, h, swapCount);
         diag_dump_gl_state(swapCount);
         diag_read_pixels(w, h);
+        if (swapCount == 60 || swapCount == 150 || swapCount == 400)
+            diag_dump_thumbnail(swapCount);
         // TGLES bridge-side pixels + (at #600) gap ledger: tells black-screen
         // apart (TGLES draws nothing vs present never reaches the screen).
         tgles_probe_diagnostics(swapCount);
     }
-    if (!handle.eglSwapBuffers(g_EglDisplay, currentBundle->gl.surface)) {
-        if (handle.eglGetError() == EGL_BAD_SURFACE)
-            NSLog(@"eglSwapBuffers error 0x%x", handle.eglGetError());
-    } else if (EGLRenderLogEnabled() && (swapCount <= 5 || (swapCount % 300) == 0)) {
-        NSLog(@"EGLBridge: swap #%d ok", swapCount);
+    if (EGLPresentTestEnabled() && swapCount >= 120 && swapCount <= 1300) {
+        // ~5s magenta window (2-7s after the render loop starts): if the
+        // screen never turns magenta, present is broken; if it does, the
+        // black/mis-composited menu points at the draw path.
+        EGLint pw = 0, ph = 0;
+        handle.eglQuerySurface(g_EglDisplay, currentBundle->gl.surface, EGL_WIDTH, &pw);
+        handle.eglQuerySurface(g_EglDisplay, currentBundle->gl.surface, EGL_HEIGHT, &ph);
+        if (pw <= 0 || ph <= 0) {
+            CALayer *layer4 = SurfaceViewController.surface.layer;
+            if ([layer4 isKindOfClass:CAMetalLayer.class]) {
+                CAMetalLayer *ml4 = (CAMetalLayer *)layer4;
+                CGFloat sc4 = ml4.contentsScale > 0 ? ml4.contentsScale : UIScreen.mainScreen.scale;
+                pw = (EGLint)MAX(2, ml4.bounds.size.width * sc4);
+                ph = (EGLint)MAX(2, ml4.bounds.size.height * sc4);
+            }
+        }
+        diag_present_test(swapCount, pw, ph);
+    }
+    // Bracket the swap. The game's own "Post render" check sees 0x501 every
+    // frame while every other GL call in the loop is error-free, so the error
+    // must originate (or be dropped) inside ANGLE's eglSwapBuffers. The
+    // timing + current-surface fields also tell a real present (waits for a
+    // drawable) from a no-op/failed one.
+    typedef unsigned int (*glGetErrorFn)(void);
+    static glGetErrorFn swapGetError = NULL;
+    unsigned int glErrBeforeSwap = 0;
+    if (EGLRenderLogEnabled()) {
+        if (!swapGetError) swapGetError = (glGetErrorFn)resolve_gl("glGetError");
+        if (swapGetError) glErrBeforeSwap = swapGetError();
+    }
+    CFTimeInterval swapStart = CACurrentMediaTime();
+    EGLBoolean swapOk = handle.eglSwapBuffers(g_EglDisplay, currentBundle->gl.surface);
+    CFTimeInterval swapMs = (CACurrentMediaTime() - swapStart) * 1000.0;
+    EGLint swapEglErr = 0;
+    if (!swapOk) swapEglErr = handle.eglGetError();
+    unsigned int glErrAfterSwap = 0;
+    if (EGLRenderLogEnabled() && swapGetError) glErrAfterSwap = swapGetError();
+    if (EGLRenderLogEnabled()) {
+        NSLog(@"EGLBridge: [swap #%d] ok=%d glErrBefore=0x%x glErrAfter=0x%x eglErr=0x%x took=%.2fms ctx=%p draw=%p read=%p",
+              swapCount, swapOk, glErrBeforeSwap, glErrAfterSwap, swapEglErr, swapMs,
+              (void *)handle.eglGetCurrentContext(),
+              (void *)handle.eglGetCurrentSurface(EGL_DRAW),
+              (void *)handle.eglGetCurrentSurface(EGL_READ));
+    } else if (!swapOk) {
+        NSLog(@"eglSwapBuffers error 0x%x", swapEglErr);
     }
     // TGLES host error poll (render-log only): the backend's host swap runs
     // inside the frontend swap above on this same thread. A latched host

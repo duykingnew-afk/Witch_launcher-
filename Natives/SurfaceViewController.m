@@ -19,6 +19,7 @@
 #import "MinecraftResourceUtils.h"
 #import "PerfRecorder.h"
 #import "PLProfiles.h"
+#import "RamDonor/WitchRamBudget.h"
 #import "SurfaceViewController.h"
 #import "SurfaceViewController+HangDetect.h"
 #import "SurfaceViewController+LaunchSplash.h"
@@ -31,6 +32,7 @@
 #import "touchcontroller_launcher.h"
 #import "CursorManager.h"
 #import "CursorTypeManager.h"
+#import "TapIndicatorView.h"
 
 #include "glfw_keycodes.h"
 #include "utils.h"
@@ -113,6 +115,8 @@ static GameSurfaceView* pojavWindow;
 
 @property(nonatomic) UILongPressGestureRecognizer* longPressGesture, *longPressTwoGesture;
 @property(nonatomic) UITapGestureRecognizer *tapGesture, *doubleTapGesture;
+@property(nonatomic) TapIndicatorView *tapIndicatorView;
+@property(nonatomic) TapObserverGestureRecognizer *tapObserverGesture;
 
 @property(nonatomic) id mouseConnectCallback, mouseDisconnectCallback;
 @property(nonatomic) id controllerConnectCallback, controllerDisconnectCallback;
@@ -136,6 +140,8 @@ static GameSurfaceView* pojavWindow;
 @property(nonatomic) NSString *jarPath;
 @property(nonatomic) NSArray<NSString *> *jarArgs;
 @property(nonatomic) int jarMinJavaVersion;
+
+- (void)executebtnKeycode:(int)keycode sender:(ControlButton *)sender held:(int)held;
 
 @end
 
@@ -209,7 +215,7 @@ static GameSurfaceView* pojavWindow;
 
     [self updateSavedResolution];
 
-    self.rootView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, self.view.frame.size.width + 30.0, self.view.frame.size.height)];
+    self.rootView = [[UIView alloc] initWithFrame:self.view.frame];
     [self.view addSubview:self.rootView];
 
     self.ctrlView = [[ControlLayout alloc] initWithFrame:getSafeArea(self.view.frame)];
@@ -236,6 +242,7 @@ static GameSurfaceView* pojavWindow;
 
     [self.rootView addSubview:self.touchView];
     [self.rootView addSubview:self.ctrlView];
+    [self installTapIndicator];
 
     [self performSelector:@selector(setupCategory_Navigation)];
 
@@ -444,6 +451,22 @@ static GameSurfaceView* pojavWindow;
     [self launchMinecraft];
 }
 
+- (void)installTapIndicator {
+    if (self.tapIndicatorView) return;
+    self.rootView.multipleTouchEnabled = YES;
+    TapIndicatorView *overlay = [[TapIndicatorView alloc] initWithFrame:self.rootView.bounds];
+    overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    overlay.styleIdentifier = getPrefObject(@"control.show_taps_style");
+    [self.rootView addSubview:overlay];
+    self.tapIndicatorView = overlay;
+
+    TapObserverGestureRecognizer *observer =
+        [[TapObserverGestureRecognizer alloc] initWithTarget:nil action:nil];
+    observer.overlay = overlay;
+    [self.rootView addGestureRecognizer:observer];
+    self.tapObserverGesture = observer;
+}
+
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
     if (self.surfaceView.superview == nil) return;
@@ -478,6 +501,11 @@ static GameSurfaceView* pojavWindow;
         [staleTouchSweepTimer invalidate];
         staleTouchSweepTimer = nil;
     }
+    [self.tapIndicatorView endAllTouches];
+    [self.tapIndicatorView removeFromSuperview];
+    [self.tapObserverGesture.view removeGestureRecognizer:self.tapObserverGesture];
+    self.tapIndicatorView = nil;
+    self.tapObserverGesture = nil;
     [self performSelector:@selector(widgetStopTimer)];
 
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
@@ -613,16 +641,9 @@ static GameSurfaceView* pojavWindow;
 }
 
 - (void)updateJetsamControl {
-    if (!getEntitlementValue(@"com.apple.private.memorystatus")) {
-        return;
-    }
-    // More 1024MB is necessary for other memory regions (native, Java GC, etc.)
-    int limit = getPrefInt(@"java.allocated_memory") + 1024;
-    if (memorystatus_control(MEMORYSTATUS_CMD_SET_JETSAM_TASK_LIMIT, getpid(), limit, NULL, 0) == -1) {
-        NSLog(@"Failed to set Jetsam task limit: error: %s", strerror(errno));
-    } else {
-        NSLog(@"Successfully set Jetsam task limit");
-    }
+    // Heap + native + launcher headroom. If the launcher later prepares RAM
+    // donation it lowers this to native + headroom before JLI_Launch.
+    WitchSetJetsamLimitMB(WitchJetsamFootprintMB());
 }
 
 - (void)updatePreferenceChanges {
@@ -667,6 +688,7 @@ static GameSurfaceView* pojavWindow;
     self.enableHoldGesture = getPrefBool(@"control.gesture_hold");
     self.enableDoubleTapOffhand = getPrefBool(@"control.doubletap_offhand");
     self.shouldTriggerHaptic = !getPrefBool(@"control.disable_haptics");
+    NSLog(@"[Hotbar] gestures=%d slideable=%d", self.enableHotbarGestures, self.slideableHotbar);
 
     self.scrollPanGesture.enabled = self.enableMouseGestures;
     self.doubleTapGesture.enabled = self.enableHotbarGestures;
@@ -685,6 +707,17 @@ static GameSurfaceView* pojavWindow;
     }
     // Update pointer lock state
     [self setNeedsUpdateOfPrefersPointerLocked];
+}
+
+- (void)showTextInput {
+    [self applyKeyboardToolbarPreference];
+    [self.inputTextField becomeFirstResponder];
+    // Insert an undeletable space
+    self.inputTextField.text = @" ";
+}
+
+- (void)hideTextInput {
+    [self.inputTextField resignFirstResponder];
 }
 
 - (void)applyKeyboardToolbarPreference {
@@ -822,22 +855,29 @@ static GameSurfaceView* pojavWindow;
         self.surfaceView.frame = self.surfaceView.superview.frame;
     }
 
-    // Witch patch: with the FidelityFX upscaler the swapchain has to be as
-    // big as the drawable (the physical screen), because the game renders
-    // into its own smaller render target and the upscaler writes the
-    // upscaled frame into the swapchain. With the drawable at the
-    // resolution scale instead, iOS would magnify the whole frame with a
-    // nearest filter (blocky) and the HUD would be blown up with it.
-    // The agent forces VulkanGpuSurface.configure() to the drawable size,
-    // so the drawable and the swapchain always match.
+    // Every layer-derived backend sizes its drawable from
+    // bounds x contentsScale (ANGLE: GL4ES/TinyANGLE/LTW/MobileGlues; TGLES;
+    // TGLMT's fallback), so contentsScale IS the render scale. It must
+    // follow the game framebuffer (windowWidth/Height = physical x reso,
+    // below): the game draws windowWidth x windowHeight and Core Animation
+    // stretches that drawable over the full-screen layer. With the full
+    // screen scale the drawable stays physical while the game only fills
+    // the smaller framebuffer area, leaving black borders around the frame
+    // when video.resolution < 100%. FSR is the exception: its agent forces
+    // the swapchain to the drawable size, so that path needs a
+    // physical-size drawable.
     CGFloat surfaceScale = fsrUpscalerActive() ? 1.0f : resolutionScale;
-
     self.surfaceView.layer.contentsScale = self.screenScale * surfaceScale;
 
     physicalWidth = roundf(self.surfaceView.frame.size.width * self.screenScale);
     physicalHeight = roundf(self.surfaceView.frame.size.height * self.screenScale);
     windowWidth = roundf(physicalWidth * resolutionScale);
     windowHeight = roundf(physicalHeight * resolutionScale);
+    /* The hotbar hit test maps the touch points (surfaceView space) to the
+     * game's GUI units, so it needs the surface size in points. SDL3 sessions
+     * report it via AASDL_NoteWindow, GLFW sessions never do. */
+    AASDL_NoteViewSize((int)lroundf(self.surfaceView.frame.size.width),
+                       (int)lroundf(self.surfaceView.frame.size.height));
     lastSurfaceSize = self.surfaceView.superview.bounds.size;
     // Resolution should not be odd
     if ((windowWidth % 2) != 0) {
@@ -846,6 +886,19 @@ static GameSurfaceView* pojavWindow;
     if ((windowHeight % 2) != 0) {
         --windowHeight;
     }
+
+    // contentsScale changes alone never trigger layoutSubviews (the frame
+    // assignment above is a no-op when the size is unchanged), so the
+    // drawable and the size-tracking backends would keep the old scale —
+    // the window itself then shrinks/crops with video.resolution instead of
+    // only the render resolution changing. Sync them here, exactly as a
+    // rotation (bounds change) does. NOTE: sync AFTER the new
+    // windowWidth/windowHeight are computed above — TGLMT's target resize
+    // follows the game framebuffer size, so syncing first would resize it
+    // to the stale size and leave the render smaller than the screen
+    // (black border on reso change / stretched image on rotation).
+    [self.surfaceView syncLayerSize];
+
     CallbackBridge_nativeSendScreenSize(windowWidth, windowHeight);
 }
 
@@ -886,7 +939,11 @@ static GameSurfaceView* pojavWindow;
 
     // Update cursor position
     if (isGrabbing == JNI_TRUE) {
-        CGFloat screenScale = self.surfaceView.layer.contentsScale;
+        // Grab-mode cursor positions are physical device pixels (the input
+        // bridge scales them down to the game framebuffer while grabbing).
+        // layer.contentsScale is the render scale, not the screen scale, so
+        // it must not be used here once video.resolution < 100%.
+        CGFloat screenScale = self.screenScale;
         CallbackBridge_nativeSendCursorPos(ACTION_DOWN, lastVirtualMousePoint.x * screenScale, lastVirtualMousePoint.y * screenScale);
         virtualMouseFrame.origin.x = self.view.frame.size.width / 2;
         virtualMouseFrame.origin.y = self.view.frame.size.height / 2;
@@ -1015,7 +1072,7 @@ static GameSurfaceView* pojavWindow;
 - (void)viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator
 {
     [coordinator animateAlongsideTransition:^(id<UIViewControllerTransitionCoordinatorContext>  _Nonnull context) {
-        self.rootView.bounds = CGRectMake(0, 0, size.width + 30.0, size.height);
+        self.rootView.frame = CGRectMake(0, 0, size.width, size.height);
 
         CGRect frame = self.view.frame;
         frame.size = size;
@@ -1090,14 +1147,12 @@ static GameSurfaceView* pojavWindow;
 }
 
 - (void)keyboardGesture:(UIGestureRecognizer*)gestureRecognizer {
+    if (!getPrefBool(@"control.two_finger_keyboard")) return;
     if (gestureRecognizer.state == UIGestureRecognizerStateBegan) {
         if (self.inputTextField.isFirstResponder) {
-            [self.inputTextField resignFirstResponder];
+            [self hideTextInput];
         } else {
-            [self applyKeyboardToolbarPreference];
-            [self.inputTextField becomeFirstResponder];
-            // Insert an undeletable space
-            self.inputTextField.text = @" ";
+            [self showTextInput];
         }
     }
 }
@@ -1169,6 +1224,7 @@ static GameSurfaceView* pojavWindow;
              * visibly slot 1) produced no key at all. */
             if (slot != -1 && (event == ACTION_DOWN || currentHotbarSlot != slot)) {
                 currentHotbarSlot = slot;
+                NSLog(@"[Hotbar] key slot=%d event=%d", slot, event);
                 CallbackBridge_nativeSendKey(slot, 0, 1, 0);
                 CallbackBridge_nativeSendKey(slot, 0, 0, 0);
                 return;
@@ -1344,6 +1400,7 @@ static GameSurfaceView* pojavWindow;
         } else if (!self.slideableHotbar) {
             /* Slideable hotbars already select on the initial ACTION_DOWN;
              * only the non-slideable path needs the tap recognizer. */
+            NSLog(@"[Hotbar] tap key slot=%d", currentHotbarSlot);
             CallbackBridge_nativeSendKey(currentHotbarSlot, 0, 1, 0);
             CallbackBridge_nativeSendKey(currentHotbarSlot, 0, 0, 0);
         }
@@ -1486,78 +1543,136 @@ static GameSurfaceView* pojavWindow;
 
 #pragma mark - On-screen button functions
 
-- (void)executebtn:(ControlButton *)sender withAction:(int)action {
-    int held = action == ACTION_DOWN;
+// Vanilla only samples keyboard state once per game tick (50ms). A very quick
+// tap can be entirely missed, which breaks tick-polled inputs such as walking
+// and double-tap-W sprinting. Keep keyboard-only taps held for at least one
+// tick before sending the release event. Mouse buttons and special actions
+// are not affected.
+static const NSTimeInterval kMinimumKeyHoldDuration = 0.1;
+
+- (BOOL)isKeyboardOnlyButton:(ControlButton *)button {
+    BOOL hasKey = NO;
     for (int i = 0; i < 4; i++) {
-        int keycode = ((NSNumber *)sender.properties[@"keycodes"][i]).intValue;
+        int keycode = ((NSNumber *)button.properties[@"keycodes"][i]).intValue;
         if (keycode < 0) {
-            switch (keycode) {
-                case SPECIALBTN_KEYBOARD:
-                    if (held == 0) {
-                        if (self.inputTextField.isFirstResponder) {
-                            [self.inputTextField resignFirstResponder];
-                        } else {
-                            [self applyKeyboardToolbarPreference];
-                            [self.inputTextField becomeFirstResponder];
-                            // Insert an undeletable space
-                            self.inputTextField.text = @" ";
-                        }
+            return NO;
+        }
+        if (keycode > 0) {
+            hasKey = YES;
+        }
+    }
+    return hasKey;
+}
+
+- (void)executebtn:(ControlButton *)sender withAction:(int)action {
+    if (action == ACTION_DOWN) {
+        sender.keyPressGeneration += 1;
+        sender.keyDownTime = CACurrentMediaTime();
+    } else if (action == ACTION_UP && [self isKeyboardOnlyButton:sender]) {
+        NSTimeInterval remaining = kMinimumKeyHoldDuration - (CACurrentMediaTime() - sender.keyDownTime);
+        if (remaining > 0) {
+            NSUInteger generation = sender.keyPressGeneration;
+            __weak ControlButton *weakSender = sender;
+            __weak SurfaceViewController *weakSelf = self;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(remaining * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                ControlButton *strongSender = weakSender;
+                if (strongSender == nil || strongSender.keyPressGeneration != generation) {
+                    return;
+                }
+                [weakSelf executebtnNow:strongSender withAction:ACTION_UP];
+            });
+            return;
+        }
+    }
+    [self executebtnNow:sender withAction:action];
+}
+
+- (void)executebtnKeycode:(int)keycode sender:(ControlButton *)sender held:(int)held {
+    if (keycode < 0) {
+        switch (keycode) {
+            case SPECIALBTN_KEYBOARD:
+                if (held == 0) {
+                    if (self.inputTextField.isFirstResponder) {
+                        [self hideTextInput];
+                    } else {
+                        [self showTextInput];
                     }
-                    break;
+                }
+                break;
 
-                case SPECIALBTN_MOUSEPRI:
-                    CallbackBridge_nativeSendMouseButton(GLFW_MOUSE_BUTTON_LEFT, held, 0);
-                    break;
+            case SPECIALBTN_MOUSEPRI:
+                CallbackBridge_nativeSendMouseButton(GLFW_MOUSE_BUTTON_LEFT, held, 0);
+                break;
 
-                case SPECIALBTN_MOUSESEC:
-                    CallbackBridge_nativeSendMouseButton(GLFW_MOUSE_BUTTON_RIGHT, held, 0);
-                    break;
+            case SPECIALBTN_MOUSESEC:
+                CallbackBridge_nativeSendMouseButton(GLFW_MOUSE_BUTTON_RIGHT, held, 0);
+                break;
 
-                case SPECIALBTN_MOUSEMID:
-                    CallbackBridge_nativeSendMouseButton(GLFW_MOUSE_BUTTON_MIDDLE, held, 0);
-                    break;
+            case SPECIALBTN_MOUSEMID:
+                CallbackBridge_nativeSendMouseButton(GLFW_MOUSE_BUTTON_MIDDLE, held, 0);
+                break;
 
-                case SPECIALBTN_TOGGLECTRL:
-                    [self executebtn_special_togglebtn:held];
-                    break;
+            case SPECIALBTN_TOGGLECTRL:
+                [self executebtn_special_togglebtn:held];
+                break;
 
-                case SPECIALBTN_SCROLLDOWN:
-                    if (!held) {
-                        CallbackBridge_nativeSendScroll(0.0, 1.0);
-                    }
-                    break;
+            case SPECIALBTN_SCROLLDOWN:
+                if (!held) {
+                    CallbackBridge_nativeSendScroll(0.0, 1.0);
+                }
+                break;
 
-                case SPECIALBTN_SCROLLUP:
-                    if (!held) {
-                        CallbackBridge_nativeSendScroll(0.0, -1.0);
-                    }
-                    break;
+            case SPECIALBTN_SCROLLUP:
+                if (!held) {
+                    CallbackBridge_nativeSendScroll(0.0, -1.0);
+                }
+                break;
 
-                case SPECIALBTN_VIRTUALMOUSE:
-                    if (!isGrabbing && !held) {
-                        virtualMouseEnabled = !virtualMouseEnabled;
-                        self.mousePointerView.hidden = !virtualMouseEnabled;
-                        setPrefBool(@"control.virtmouse_enable", virtualMouseEnabled);
-                        AmethystSetSystemPointerHidden(self.view, virtualMouseEnabled);
-                        [self setNeedsUpdateOfPrefersPointerLocked];
-                    }
-                    break;
+            case SPECIALBTN_VIRTUALMOUSE:
+                if (!isGrabbing && !held) {
+                    virtualMouseEnabled = !virtualMouseEnabled;
+                    self.mousePointerView.hidden = !virtualMouseEnabled;
+                    setPrefBool(@"control.virtmouse_enable", virtualMouseEnabled);
+                    AmethystSetSystemPointerHidden(self.view, virtualMouseEnabled);
+                    [self setNeedsUpdateOfPrefersPointerLocked];
+                }
+                break;
 
-                case SPECIALBTN_MENU:
-                    if (!held) {
-                        [self actionOpenNavigationMenu];
-                    }
-                    break;
+            case SPECIALBTN_MENU:
+                if (!held) {
+                    [self actionOpenNavigationMenu];
+                }
+                break;
 
-                default:
-                    NSLog(@"Warning: button %@ sent unknown special keycode: %d", sender.titleLabel.text, keycode);
-                    break;
+            default:
+                NSLog(@"Warning: button %@ sent unknown special keycode: %d", sender.titleLabel.text, keycode);
+                break;
+        }
+    } else if (keycode > 0) {
+        // there's no key id 0, but we accidentally used -1 as a special key id, so we had to do that
+        // if (keycode == 0) { keycode = -1; }
+        // at the moment, send unknown keycode does nothing, may even cause performance issue, so ignore it
+        CallbackBridge_nativeSendKey(keycode, 0, held, 0);
+    }
+}
+
+- (void)executebtnNow:(ControlButton *)sender withAction:(int)action {
+    int held = action == ACTION_DOWN;
+    /* Minecraft 1.21.9+ reads the modifiers attached to the click event
+     * instead of polling the keyboard state when the screen handles it, and
+     * the input bridge invokes the game callbacks synchronously in injection
+     * order. A combined control such as Shift + LMB must therefore inject the
+     * modifier/keys before the mouse button on press, and release the mouse
+     * button before the modifier keys on release; otherwise the click carries
+     * no Shift bit and quick-move (shift-click) never triggers. */
+    for (int pass = 0; pass < 2; pass++) {
+        BOOL specialPass = held ? (pass == 1) : (pass == 0);
+        for (int i = 0; i < 4; i++) {
+            int keycode = ((NSNumber *)sender.properties[@"keycodes"][i]).intValue;
+            if (keycode == 0 || (keycode < 0) != specialPass) {
+                continue;
             }
-        } else if (keycode > 0) {
-            // there's no key id 0, but we accidentally used -1 as a special key id, so we had to do that
-            // if (keycode == 0) { keycode = -1; }
-            // at the moment, send unknown keycode does nothing, may even cause performance issue, so ignore it
-            CallbackBridge_nativeSendKey(keycode, 0, held, 0);
+            [self executebtnKeycode:keycode sender:sender held:held];
         }
     }
 }

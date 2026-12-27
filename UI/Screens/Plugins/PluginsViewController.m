@@ -1,4 +1,5 @@
 #import "PluginsViewController.h"
+#import "AmethystGlassControl.h"
 #import "PluginDetailViewController.h"
 #import "PluginInstallFlow.h"
 #import "PluginRiskBadgeView.h"
@@ -81,7 +82,7 @@ typedef NS_ENUM(NSInteger, PluginsSection) {
         _actionButton.contentEdgeInsets = UIEdgeInsetsMake(5, 10, 5, 10);
         _actionButton.hidden = YES;
 
-        _enabledSwitch = [[UISwitch alloc] init];
+        _enabledSwitch = [[AmethystSwitch alloc] init];
         _enabledSwitch.translatesAutoresizingMaskIntoConstraints = NO;
         _enabledSwitch.hidden = YES;
 
@@ -298,17 +299,21 @@ typedef NS_ENUM(NSInteger, PluginsSection) {
 - (void)verifyPackage:(NSDictionary *)info localURL:(NSURL *)localURL {
     [self showVerificationOverlay];
     __weak typeof(self) weakSelf = self;
-    [WitchPluginManager.shared verifyPackageInfo:info completion:^(BOOL verified, NSError *verifyError) {
+    [WitchPluginManager.shared checkPackageTrust:info completion:^(WitchPluginTrust trust, NSString *reason, NSError *trustError) {
         PluginsViewController *strongSelf = weakSelf;
         if (!strongSelf) return;
         [strongSelf hideVerificationOverlay];
-        if (!verified) {
+        if (trustError) {
+            // A build the registry blocked is never installed.
             [[NSFileManager defaultManager] removeItemAtPath:localURL.path error:nil];
-            showDialog(localize(@"Verification Failed", nil), verifyError.localizedDescription ?: localize(@"Registry verification failed.", nil));
+            showDialog(localize(@"Verification Failed", nil), trustError.localizedDescription);
             return;
         }
         WitchPluginRiskReport *risk = [info[@"risk"] isKindOfClass:[WitchPluginRiskReport class]] ? info[@"risk"] : nil;
-        [strongSelf presentInstallForPackage:localURL info:info risk:risk isUpdate:NO];
+        WitchPluginInstallOptions *options = [WitchPluginInstallOptions defaultOptions];
+        options.trust = trust;
+        options.trustMessage = reason;
+        [strongSelf presentInstallForPackage:localURL info:info risk:risk options:options];
     }];
 }
 
@@ -330,7 +335,7 @@ typedef NS_ENUM(NSInteger, PluginsSection) {
 - (void)presentInstallForPackage:(NSURL *)packageURL
                             info:(NSDictionary *)info
                             risk:(WitchPluginRiskReport *)risk
-                         isUpdate:(BOOL)isUpdate {
+                         options:(WitchPluginInstallOptions *)options {
     NSDictionary *manifest = info[@"manifest"];
     NSString *pluginID = [manifest[@"id"] isKindOfClass:[NSString class]] ? manifest[@"id"] : @"";
     if (pluginID.length > 0 && risk) {
@@ -340,7 +345,7 @@ typedef NS_ENUM(NSInteger, PluginsSection) {
     [PluginInstallFlow.shared presentInstallForPackageURL:packageURL
                                                      info:info
                                                      risk:risk
-                                                  isUpdate:isUpdate
+                                                  options:options
                                         fromViewController:self];
 }
 
@@ -480,7 +485,7 @@ typedef NS_ENUM(NSInteger, PluginsSection) {
         cell.detailTextLabel.text = WitchPluginManager.shared.safeMode ? localize(@"Plugins are skipped at launch.", nil) : localize(@"Plugins load normally at launch.", nil);
         UISwitch *toggle = (UISwitch *)cell.accessoryView;
         if (![toggle isKindOfClass:[UISwitch class]]) {
-            toggle = [[UISwitch alloc] init];
+            toggle = [[AmethystSwitch alloc] init];
             [toggle addTarget:self action:@selector(safeModeChanged:) forControlEvents:UIControlEventValueChanged];
             cell.accessoryView = toggle;
         }
@@ -540,7 +545,7 @@ typedef NS_ENUM(NSInteger, PluginsSection) {
     cell.catalogEntryID = nil;
     cell.actionButton.hidden = YES;
     NSString *status = localize(@"Unverified", nil);
-    if (plugin.verificationState == WitchPluginVerificationStateVerified) status = localize(@"Verified", nil);
+    if (plugin.trust == WitchPluginTrustPublisher) status = localize(@"Verified", nil);
     else if (plugin.verificationState == WitchPluginVerificationStateRevoked) status = localize(@"Revoked", nil);
     else if (plugin.verificationState == WitchPluginVerificationStateInvalid) status = localize(@"Blocked", nil);
     NSMutableString *subtitle = [NSMutableString stringWithFormat:@"v%@  ·  %@  ·  %@", plugin.version, plugin.license, status];

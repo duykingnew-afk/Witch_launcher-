@@ -1,5 +1,6 @@
 #import "InstalledModsManager.h"
 #import "VersionDirectoryManager.h"
+#import "PLProfiles.h"
 
 NSString * const InstalledModsDidChangeNotification = @"InstalledModsDidChangeNotification";
 
@@ -11,7 +12,11 @@ static NSString * const kModsManifestName = @"installed_mods.json";
 static NSString * const kShaderManifestName = @"installed_shaderpacks.json";
 static NSString * const kResourceManifestName = @"installed_resourcepacks.json";
 
-@implementation InstalledModsManager
+@implementation InstalledModsManager {
+    // setEnabledForAll moves many files; postChange would otherwise emit one
+    // notification per file and make every observer re-scan the tab N times.
+    BOOL _suppressChangeNotifications;
+}
 
 + (InstalledModsManager *)shared {
     static InstalledModsManager *instance = nil;
@@ -23,10 +28,25 @@ static NSString * const kResourceManifestName = @"installed_resourcepacks.json";
 #pragma mark - Directories
 
 - (NSString *)versionKeyForCurrentProfile {
-    VersionProfile *profile = VersionDirectoryManager.shared.currentProfile;
-    NSString *ver = profile.mcVersion ?: VersionDirectoryManager.shared.currentVersion;
-    if (ver.length == 0) ver = @"";
-    return ver;
+    // Content directories are keyed by the full version folder id
+    // ("fabric-loader-<loader>-<mc>", "forge-<mc>-<loader>", a modpack name,
+    // or a plain "<mc>" only for actual Vanilla installs). mcVersion is just
+    // the Minecraft release number, so using it here would send Fabric/Forge
+    // installs into the Vanilla folder. Mirror the launch path resolution:
+    // selected version -> selected launcher profile -> bare MC version.
+    VersionDirectoryManager *mgr = VersionDirectoryManager.shared;
+    NSString *ver = mgr.currentVersion;
+    if (ver.length == 0) {
+        // Before any version is selected (e.g. cold start), fall back to the
+        // selected launcher profile only when it points at an installed
+        // version folder; "latest-*" aliases are resolved at launch time.
+        id lastVersion = PLProfiles.current.selectedProfile[@"lastVersionId"];
+        if ([lastVersion isKindOfClass:[NSString class]] && [(NSString *)lastVersion length] > 0 &&
+            [[NSFileManager defaultManager] fileExistsAtPath:[mgr versionPathForVersion:lastVersion]]) {
+            ver = lastVersion;
+        }
+    }
+    return ver.length > 0 ? ver : @"";
 }
 
 - (NSString *)modsDirForCurrentProfile {
@@ -177,6 +197,7 @@ static NSString * const kResourceManifestName = @"installed_resourcepacks.json";
 // parsed metadata are still valid), so observers can take a cheap path
 // instead of re-enriching every row.
 - (void)postChangeWithReason:(NSString *)reason {
+    if (_suppressChangeNotifications) return;
     [[NSNotificationCenter defaultCenter] postNotificationName:InstalledModsDidChangeNotification
                                                         object:nil
                                                       userInfo:@{@"reason": reason ?: @"files"}];
@@ -199,6 +220,12 @@ static NSString * const kResourceManifestName = @"installed_resourcepacks.json";
         NSMutableDictionary *item = [entry mutableCopy];
         item[@"project_id"] = pid;
         if (!item[@"category"]) item[@"category"] = cat;
+        // Older manifests could store the full version folder id as
+        // mc_version; show the real Minecraft release.
+        if ([item[@"mc_version"] isKindOfClass:[NSString class]]) {
+            NSString *cleaned = [VersionProfile cleanMinecraftVersion:item[@"mc_version"]];
+            if (cleaned.length > 0) item[@"mc_version"] = cleaned;
+        }
         [out addObject:item];
     }
     [out sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
@@ -306,7 +333,12 @@ static NSString * const kResourceManifestName = @"installed_resourcepacks.json";
         if (source.length > 0) existing[@"source"] = source;
         else if (!existing[@"source"]) existing[@"source"] = @"";
         existing[@"category"] = cat;
-        if (mcVersion.length > 0) existing[@"mc_version"] = mcVersion;
+        if (mcVersion.length > 0) {
+            // Callers may pass the version folder id ("fabric-loader-..."):
+            // keep only the real Minecraft release for display/update checks.
+            NSString *cleaned = [VersionProfile cleanMinecraftVersion:mcVersion];
+            existing[@"mc_version"] = cleaned.length > 0 ? cleaned : mcVersion;
+        }
         if (loader.length > 0) existing[@"loader"] = loader;
         if (projectType.length > 0) existing[@"project_type"] = projectType;
         else if (!existing[@"project_type"]) existing[@"project_type"] = @"mod";
@@ -469,6 +501,56 @@ static NSString * const kResourceManifestName = @"installed_resourcepacks.json";
     if (!ok) NSLog(@"[InstalledMods] setEnabled=%d %@ failed: %@", enabled, filename, err);
     else [self postChangeWithReason:@"enabled"];
     return ok;
+}
+
+- (NSInteger)setEnabledForAll:(BOOL)enabled category:(NSString *)category {
+    return [self setEnabledForAll:enabled category:category profile:nil];
+}
+
+- (NSInteger)setEnabledForAll:(BOOL)enabled category:(NSString *)category profile:(NSDictionary *)profile {
+    NSArray<NSDictionary *> *items = [self allInstalledForCategory:category profile:profile];
+    NSInteger changed = 0;
+    _suppressChangeNotifications = YES;
+    for (NSDictionary *item in items) {
+        NSString *filename = item[@"filename"];
+        if (![filename isKindOfClass:[NSString class]] || filename.length == 0) continue;
+        if ([self isEnabledForFilename:filename category:category profile:profile] == enabled) continue;
+        if ([self setEnabled:enabled forFilename:filename category:category profile:profile]) changed++;
+    }
+    _suppressChangeNotifications = NO;
+    if (changed > 0) [self postChangeWithReason:@"enabled"];
+    return changed;
+}
+
+- (NSInteger)setEnabledForAllFiles:(BOOL)enabled category:(NSString *)category {
+    return [self setEnabledForAllFiles:enabled category:category profile:nil];
+}
+
+- (NSInteger)setEnabledForAllFiles:(BOOL)enabled category:(NSString *)category profile:(NSDictionary *)profile {
+    NSString *cat = [self normalizedCategory:category];
+    NSString *dir = profile ? [self dirForCategory:cat profile:profile] : [self dirForCategory:cat];
+    NSString *offDir = [self offDirForCategory:cat profile:profile];
+    NSString *ext = [cat isEqualToString:InstalledItemCategoryMod] ? @".jar" : @".zip";
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSMutableOrderedSet<NSString *> *names = [NSMutableOrderedSet orderedSet];
+    for (NSString *path in @[dir ?: @"", offDir ?: @""]) {
+        for (NSString *f in [fm contentsOfDirectoryAtPath:path error:nil] ?: @[]) {
+            if ([f hasPrefix:@"."]) continue;
+            BOOL isDir = NO;
+            if (![fm fileExistsAtPath:[path stringByAppendingPathComponent:f] isDirectory:&isDir] || isDir) continue;
+            if ([f hasSuffix:ext]) [names addObject:f];
+            else if ([f hasSuffix:[ext stringByAppendingString:@".off"]]) [names addObject:[self baseNameForFilename:f]];
+        }
+    }
+    NSInteger changed = 0;
+    _suppressChangeNotifications = YES;
+    for (NSString *filename in names) {
+        if ([self isEnabledForFilename:filename category:cat profile:profile] == enabled) continue;
+        if ([self setEnabled:enabled forFilename:filename category:cat profile:profile]) changed++;
+    }
+    _suppressChangeNotifications = NO;
+    if (changed > 0) [self postChangeWithReason:@"enabled"];
+    return changed;
 }
 
 @end

@@ -46,10 +46,19 @@
 #define RENDERER_NAME_MOLTENVK "libMoltenVK.dylib"
 // MobileGL: desktop OpenGL 4.2+ implementation via Vulkan/MoltenVK backend
 #define RENDERER_NAME_MOBILEGL "libMobileGL.dylib"
+// SimpleFPEWrapper: translates Minecraft's fixed-function OpenGL (GL 1.x)
+// into GLES 3.x / desktop GL 3.2+. Loaded as opengl.libname; SFPEW_EGL points
+// at the active renderer's EGL front-end (MobileGL, MobileGlues, ANGLE,
+// LTW, Mesa EGL).
+#define RENDERER_NAME_SIMPLEFPE "libSimpleFPEWrapper.dylib"
 // TGLMT: OpenGL 4.6 Core -> Metal directly (libtglmt.dylib, no MoltenVK,
 // no ANGLE). Vanilla boot path, A11+. Selected from the renderer picker;
 // LWJGL resolves plain gl* symbols straight from this dylib.
 #define RENDERER_NAME_TGLMT "libtglmt.dylib"
+// GL4Metal: OpenGL 3.3 Core -> Metal directly (libgl4metal.dylib, no
+// MoltenVK/ANGLE/EGL). LWJGL resolves plain gl* symbols from this dylib and
+// the launcher bridge drives gl4metalInit/glMakeCurrent/glSwapBuffers.
+#define RENDERER_NAME_GL4METAL "libgl4metal.dylib"
 // Metal: direct Metal rendering. The launcher exposes the single host
 // CAMetalLayer through SDL_Metal_CreateView; a user-installed Metal mod
 // replaces the GPU backend and renders/presents on that layer.
@@ -125,6 +134,17 @@ void PLPreloadMobileGluesBackend(void);
 // JLI_Launch (MC 26.3 loads libltw during JVM startup); pojavInitOpenGL calls
 // it again on the GLFW path (idempotent).
 void PLPreloadLTWBackend(void);
+
+// Defined in egl_bridge.m. Reads the "ANGLE Backend" setting
+// (video.angle_backend, "metal" | "vulkan").
+NSString* PLAngleBackend(void);
+
+// Defined in egl_bridge.m. Pre-loads TinyANGLE's ANGLE backend (Metal
+// variant vs canonical Vulkan pair) per the "ANGLE Backend" setting.
+// JavaLauncher calls it before JLI_Launch (MC 26.2 loads libtinygl4angle
+// during JVM startup); pojavInitOpenGL calls it again on the GLFW path
+// (idempotent).
+void PLPreloadTinyAngleBackend(void);
 
 // Init functions
 void init_bypassDyldLibValidation();
@@ -223,11 +243,15 @@ void callback_LauncherViewController_installMinecraft();
 void callback_SurfaceViewController_launchMinecraft(int width, int height);
 int callback_SurfaceViewController_touchHotbar(CGFloat x, CGFloat y);
 
-// True when the FidelityFX upscaler is enabled. The launcher then renders the
-// game into a drawable with the physical screen size: the game draws into its
-// own (smaller) render target and the FidelityFX agent forces the swapchain
-// to the drawable size, so the upscaled frame reaches the screen at the
-// native resolution instead of being magnified by iOS.
+// True when the FidelityFX agent will actually upscale the game's Vulkan
+// swapchain: the launcher setting, MC 26.x, and a RenderPearl Vulkan backend
+// (the MoltenVK renderer or forced Vulkan). The launcher then renders the
+// game into a drawable with the physical screen size: the agent forces the
+// swapchain to the drawable size, so the upscaled frame reaches the screen at
+// the native resolution instead of being magnified by iOS. Every other
+// backend draws into a drawable at the game framebuffer size
+// (screenScale x resolution) so iOS stretches only the render, not the
+// window.
 BOOL fsrUpscalerActive(void);
 
 void CallbackBridge_nativeSetInputReady(BOOL inputReady);
@@ -239,8 +263,10 @@ void CallbackBridge_nativeSendMouseButton(int button, int action, int mods);
 void CallbackBridge_nativeSendScreenSize(int width, int height);
 void CallbackBridge_nativeSendScroll(CGFloat xoffset, CGFloat yoffset);
 void CallbackBridge_nativeSetWindowFocused(BOOL focused, BOOL iconified);
+void CallbackBridge_repairGameInputAfterForeground(void);
 void CallbackBridge_sendKeycode(int keycode, jchar keychar, int scancode, int modifiers, BOOL isDown);
 void CallbackBridge_pauseGameIfNeed();
 void AASDL_NoteKey();
+void AASDL_NoteViewSize(int width, int height);
 double AASDL_LastGrabChangeAge();
 bool AASDL_HardwareKeySeenWithin(double seconds);

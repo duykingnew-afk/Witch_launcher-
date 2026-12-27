@@ -9,9 +9,14 @@ OUTPUTDIR   := $(SOURCEDIR)/artifacts
 WORKINGDIR  := $(SOURCEDIR)/Natives/build
 DETECTPLAT  := $(shell uname -s)
 DETECTARCH  := $(shell uname -m)
-VERSION     := $(shell plutil -extract CFBundleShortVersionString raw -o - Natives/Info.plist 2>/dev/null || echo "1.0")
+VERSION     ?= $(shell plutil -extract CFBundleShortVersionString raw -o - Natives/Info.plist 2>/dev/null || echo "1.0")
+BUILD_NUMBER ?= $(shell echo "$(VERSION)" | sed -nE 's/.*-dev-build[.-]([0-9]+)$$/\1/p')
+ifeq ($(strip $(BUILD_NUMBER)),)
+BUILD_NUMBER := $(VERSION)
+endif
 BRANCH      := $(shell git branch --show-current 2>/dev/null || echo "unknown")
 COMMIT      := $(shell git rev-parse --short HEAD 2>/dev/null || echo "unknown")
+APPLY_VERSION := python3 $(SOURCEDIR)/scripts/ci/apply_version.py
 PLATFORM    ?= 2
 
 # Release vs Debug
@@ -31,6 +36,8 @@ SLIMMED_ONLY ?= 0
 # `make jre-download` forces download mode for that invocation.
 JRE_BUILD_MODE ?= build
 JRE_VERSIONS   ?= 8 17 21 25
+# CPU architecture for the Mac Catalyst core build (x86_64, arm64 or universal).
+MACOS_CORE_ARCH ?= $(DETECTARCH)
 
 # If not in a GitHub repository, default to these
 # so that compiling doesn't fail
@@ -118,14 +125,11 @@ POJAV_JRE25_DIR       ?= $(SOURCEDIR)/depends/java-25-openjdk
 STIKJIT_XCFRAMEWORK  := $(SOURCEDIR)/third_party/stikjit/StikJIT.xcframework
 WITCH_JIT_HELPER_DIR := $(SOURCEDIR)/tools/WitchJITHelper
 WITCH_JIT_HELPER_BUILD := $(WORKINGDIR)/jit-helper-build
-# App icon set to use: AppIcon-Light (official) or AppIcon-Development (dev builds).
-# Non-release builds carry the dev logo (local `make` + the GitHub beta
-# workflow); only RELEASE=1 builds keep the official blue one.
-ifeq (1,$(RELEASE))
-APP_ICON              ?= AppIcon-Light
-else
-APP_ICON              ?= AppIcon-Development
-endif
+WITCH_RAM_DONOR_DIR := $(SOURCEDIR)/tools/WitchRamDonor
+WITCH_RAM_DONOR_BUILD := $(WORKINGDIR)/ram-donor-build
+# App icon artwork is baked from the two master logos in Natives/logo/:
+# the Minimal diamond is the primary icon and the Classic WL mark is
+# registered as an alternate icon (switchable from Settings).
 
 # Function to use later for checking dependencies
 METHOD_DEPCHECK   = $(shell $(1) >/dev/null 2>&1 && echo 1)
@@ -195,7 +199,7 @@ METHOD_MACHO_JRE = \
 		if [[ "$$file" == *"/lib/server/libjvm.dylib" ]]; then \
 			continue; \
 		fi; \
-		if [[ "$$file" == *"/PlugIns/"* || "$$file" == *"/Frameworks/StikJIT.framework/"* ]]; then \
+		if [[ "$$file" == *"/PlugIns/"* || "$$file" == *"/Frameworks/StikJIT.framework/"* || "$$file" == *"/Frameworks/LiquidGlassKit.framework/"* ]]; then \
 			continue; \
 		fi; \
 		if [[ "$$(file $$file)" == *"Mach-O"* ]]; then \
@@ -213,7 +217,7 @@ $(error You need to install JDK 8)
 endif
 
 ifeq ($(IOS),0)
-ifeq ($(filter 1.8.0,$(shell $(BOOTJDK)/javac -version &> javaver.txt && cat javaver.txt | cut -b 7-11 && rm -rf javaver.txt)),)
+ifeq ($(filter 1.8.0,$(shell $(BOOTJDK)/javac -version 2>&1 | cut -b 7-11)),)
 $(error You need to install JDK 8)
 endif
 endif
@@ -251,19 +255,111 @@ ifndef SDKPATH
 $(error You need to specify SDKPATH to the path of iPhoneOS.sdk. The SDK version should be 14.0 or newer.)
 endif
 
-all: clean lwgjl native dep_moltenvk dep_mesa_zink dep_angle java jre assets payload package dsym
+DASHBOARD       ?= 1
+DASH_JOBS       ?= $(JOBS)
+DASH_INNER_JOBS ?= auto
+DASH_TARGETS    ?= package dsym
+DASH_HEAVY      ?= 0
+LOCALIZATION_JOBS ?= all
+PYTHON          ?= python3
+JAVA_JOBS       ?= 2
+MAKE_CMD        := $(MAKE)
+
+PAYLOAD_DEPS      := native dep_mg spvc dep_mobilegl dep_simplefpe dep_tgles dep_tglmt dep_gl4metal dep_metalbridge lwgjl java jre assets localizations jit-helper ram-donor
+DASH_PAYLOAD_DEPS := $(PAYLOAD_DEPS) dep_moltenvk dep_mesa_zink dep_angle
+
+ifeq ($(DASHBOARD_SKIP_DEPS),1)
+all:
+	@echo 'error: all is orchestrated by scripts/build_dashboard.py' >&2; exit 1
+else
+all:
+	@$(PYTHON) $(SOURCEDIR)/scripts/build_dashboard.py --jobs $(DASH_JOBS) --inner-jobs $(DASH_INNER_JOBS) --log-dir $(WORKINGDIR)/logs $(if $(filter 0,$(DASHBOARD)),--plain,) $(DASH_TARGETS)
+endif
+
+dash: all
+
+# Local development build: read the base version from origin/beta and number
+# it with the local counter in .dev-build-local. The counter resets when the
+# GitHub base version changes; no tags or commits are pushed.
+dev:
+	@set -e; \
+	eval "$$(python3 $(SOURCEDIR)/scripts/ci/version.py --mode local --shell)"; \
+	echo "Witch dev build: $$APP_VERSION (build $$BUILD_NUMBER)"; \
+	$(MAKE_CMD) all VERSION="$$APP_VERSION" BUILD_NUMBER="$$BUILD_NUMBER"
+
+rebuild: clean
+	@$(MAKE_CMD) all
+
+graph:
+	@printf '%s\n' \
+		'dep_angle:' \
+		'dep_mesa_zink:' \
+		'dep_moltenvk:' \
+		'dep_kkosmic:' \
+		'dep_moltenvk12: dep_moltenvk' \
+		'lwgjl:' \
+		'jre-fetch:' \
+		'dep_mg:' \
+		'spvc: dep_mg' \
+		'dep_simplefpe:' \
+		'dep_tgles:' \
+		'dep_tglmt:' \
+		'dep_gl4metal:' \
+		'dep_metalbridge:' \
+		'$(if $(filter 1,$(DASH_HEAVY)),dep_mobilegl: dep_moltenvk,dep_mobilegl:)' \
+		'native: dep_mg' \
+		'java: lwgjl' \
+		'jre: native jre-fetch' \
+		'logos:' \
+		'assets: logos' \
+		'localizations:' \
+		'jit-helper: native' \
+		'ram-donor: native' \
+		'payload: $(if $(filter 1,$(DASH_HEAVY)),$(DASH_PAYLOAD_DEPS),$(PAYLOAD_DEPS))' \
+		'dsym: payload' \
+		'package: payload dsym' \
+		'verify-jres: jre-fetch' \
+		'deploy: payload'
+	@$(PYTHON) $(SOURCEDIR)/scripts/fill_localizations.py --graph
+
+ifneq ($(DASHBOARD_SKIP_DEPS),1)
+native: dep_mg
+spvc: dep_mg
+java: lwgjl
+jre: native jre-fetch
+assets: logos
+jit-helper: native
+ram-donor: native
+payload: $(PAYLOAD_DEPS)
+dsym: payload
+package: payload dsym
+endif
 
 help:
 	echo 'Makefile to compile Witch'
 	echo ''
 	echo 'Usage:'
-	echo '    make                                Makes everything under all'
+	echo '    make                                Parallel dashboard build (package + dsym)'
+	echo '    make all                            Same as make'
+	echo '    make dash                           Same as make all'
+	echo '    make dev                            Build with a local dev-build version'
+	echo '    make rebuild                        Clean, then parallel dashboard build'
+	echo '    make graph                          Print the dashboard dependency graph'
 	echo '    make help                           Displays this message'
-	echo '    make all                            Builds the entire app'
+	echo '    make localizations                  Fill missing keys in every .lproj'
+	echo '    make localizations-dash             Translate missing keys in a parallel dashboard'
+	echo '    make localizations-check            Report coverage, top-3 key diffs and missing keys'
+	echo '    make localizations-stats            Show language key counts and top-3 comparison'
+	echo '    make localizations-<lang>           Translate one language, e.g. localizations-vi'
 	echo '    make native                         Builds the native app'
 	echo '    make java                           Builds the Java app'
 	echo '    make lwgjl                          Builds LWGJL 3.3.3 and 3.4.1 from source'
-	echo '    make jre                            Downloads/unpacks the iOS JREs'
+	echo '    make jre                            Builds/copies the iOS JREs into the app'
+	echo '    make macos-core                     Builds the Mac Catalyst launcher core'
+	echo '    make macos-core-universal           Builds the universal (x86_64 + arm64) Mac core'
+	echo '    make jre-fetch                      Builds/downloads and patches the iOS JREs'
+	echo '    make jre-download                   Same as jre-fetch with JRE_BUILD_MODE=download'
+	echo '    make verify-jres                    Validates the bundled JREs'
 	echo '    make assets                         Compiles Assets.xcassets'
 	echo '    make payload                        Makes Payload/Witch.app'
 	echo '    make package                        Builds ipa of Witch'
@@ -271,6 +367,18 @@ help:
 	echo '    make dsym                           Generate debug symbol files'
 	echo '    make clean                          Cleans build directories'
 	echo '    make check                          Dump all variables for checking'
+	echo ''
+	echo 'Build options:'
+	echo '    JRE_BUILD_MODE=download             Fetch prebuilt iOS JREs instead of building OpenJDK'
+	echo ''
+	echo 'Dashboard options:'
+	echo '    DASH_JOBS=<n>                       Concurrent build jobs (default: CPU count)'
+	echo '    DASH_INNER_JOBS=<n|auto>            Threads per job (default: auto)'
+	echo '    DASH_TARGETS="<targets>"            Targets to build (default: package dsym)'
+	echo '    DASH_HEAVY=1                        Also build ANGLE/Mesa/MoltenVK for payload'
+	echo '    DASHBOARD=0                         Plain log output instead of the TUI'
+	echo '    LOCALIZATION_JOBS=<n|all>           Parallel languages for localizations-dash (default: all)'
+	echo '    make dash DASH_JOBS=4 DASH_TARGETS="native java"'
 
 check:
 	$(foreach v, \
@@ -279,7 +387,7 @@ check:
 		$(info $(shell printf "%-20s" "$(v)") = $(value $(v)))) \
 	)
 
-native: dep_mg
+native:
 	echo '[Witch v$(VERSION)] native - start'
 	mkdir -p $(WORKINGDIR)
 	cd $(WORKINGDIR) && cmake \
@@ -303,7 +411,7 @@ native: dep_mg
 	-rm -f $(WORKINGDIR)/libawt_headless.dylib
 	echo '[Witch v$(VERSION)] native - end'
 
-java: lwgjl
+java:
 	echo '[Witch v$(VERSION)] java - start'
 	# lwgjl must finish first: the java compile classpath includes
 	# libs/lwjgl{,36,41}/lwjgl.jar, and the lwgjl target writes those jars.
@@ -312,11 +420,11 @@ java: lwgjl
 	# parallelism low: running 10+ javac VMs concurrently with the parallel
 	# native/lwgjl/dep_mg jobs exhausts CI runner memory and crashes javac
 	# (SIGABRT in _platform_memmove).
-	$(MAKE) -C JavaApp -j2 BOOTJDK=$(BOOTJDK)
+	$(MAKE) -C JavaApp -j$(JAVA_JOBS) BOOTJDK=$(BOOTJDK)
 	echo '[Witch v$(VERSION)] java - end'
 
-jre: native
-	echo '[Witch v$(VERSION)] jre - start'
+jre-fetch:
+	echo '[Witch v$(VERSION)] jre-fetch - start'
 	mkdir -p $(SOURCEDIR)/depends
 	@if [ '$(JRE_BUILD_MODE)' = 'download' ]; then \
 		echo '[Witch] JRE_BUILD_MODE=download: fetching prebuilt packages'; \
@@ -388,7 +496,11 @@ jre: native
 			fi; \
 		fi; \
 	done; \
-	$(MAKE) -C $(SOURCEDIR) verify-jres || { echo "[jre] ERROR: JRE verification failed" >&2; exit 1; }; \
+	$(MAKE) -C $(SOURCEDIR) verify-jres || { echo "[jre] ERROR: JRE verification failed" >&2; exit 1; }
+	echo '[Witch v$(VERSION)] jre-fetch - end'
+
+jre:
+	echo '[Witch v$(VERSION)] jre - start'
 	$(call METHOD_DIRCHECK,$(OUTPUTDIR)/java_runtimes); \
 	cp -R $(POJAV_JRE8_DIR) $(OUTPUTDIR)/java_runtimes; \
 	cp -R $(POJAV_JRE17_DIR) $(OUTPUTDIR)/java_runtimes; \
@@ -488,6 +600,13 @@ dep_mobilegl:
 		cp "$(SOURCEDIR)/Natives/resources/Frameworks/libMobileGL.dylib" "$(WORKINGDIR)/libMobileGL.dylib"; \
 	else \
 		echo '[Witch] Building MobileGL from source (two-level namespace, no flat_namespace)'; \
+		if [ -e "$(SOURCEDIR)/Natives/external/MobileGL/.git" ] && [ -f "$(SOURCEDIR)/patches/MobileGL-upstream-ios.patch" ]; then \
+			if git -C "$(SOURCEDIR)/Natives/external/MobileGL" apply --reverse --check "$(SOURCEDIR)/patches/MobileGL-upstream-ios.patch" >/dev/null 2>&1; then \
+				echo '[Witch] MobileGL iOS patch already applied'; \
+			else \
+				git -C "$(SOURCEDIR)/Natives/external/MobileGL" apply "$(SOURCEDIR)/patches/MobileGL-upstream-ios.patch"; \
+			fi; \
+		fi; \
 		mkdir -p $(WORKINGDIR)/mobilegl; \
 		cd $(WORKINGDIR)/mobilegl && cmake \
 			-DCMAKE_CROSSCOMPILING=true \
@@ -500,6 +619,8 @@ dep_mobilegl:
 			-DCMAKE_MAKE_PROGRAM=/usr/bin/make \
 			-DMOBILEGL_IOS=ON \
 			-DMOBILEGL_BACKEND_TYPE=DirectVulkan \
+			-DMOBILEGL_BUILD_DISAGGREGATED=OFF \
+			-DMOBILEGL_BUILD_DISAGGREGATED_INPROC=OFF \
 			-DMOBILEGL_BUILD_TEST=OFF \
 			-DMOBILEGL_BUILD_BENCHMARK=OFF \
 			-DMOBILEGL_VULKAN_LIBRARY="$(SOURCEDIR)/Natives/resources/Frameworks/libMoltenVK.dylib" \
@@ -512,11 +633,59 @@ dep_mobilegl:
 		cp $(WORKINGDIR)/libMobileGL.dylib $(SOURCEDIR)/Natives/resources/Frameworks/libMobileGL.dylib; \
 		install_name_tool -change @rpath/libMoltenVK.1.dylib @rpath/libMoltenVK.dylib $(WORKINGDIR)/libMobileGL.dylib; \
 		install_name_tool -change @rpath/libMoltenVK.1.dylib @rpath/libMoltenVK.dylib $(SOURCEDIR)/Natives/resources/Frameworks/libMobileGL.dylib; \
+		git -C "$(SOURCEDIR)/Natives/external/MobileGL" apply --reverse "$(SOURCEDIR)/patches/MobileGL-upstream-ios.patch" >/dev/null 2>&1 || true; \
 	fi
 	echo '[Witch v$(VERSION)] dep_mobilegl - end'
 
+# SimpleFPEWrapper translates Minecraft's fixed-function OpenGL (GL 1.x) into
+# GLES 3.x. It is loaded as the LWJGL OpenGL library (opengl.libname) and
+# talks to the renderer through SFPEW_EGL. The Apple support is a local patch
+# (patches/SimpleFPEWrapper-loader-apple.patch): upstream only opens backends
+# on Linux/Windows. The patch also exports OSMesaGetProcAddress -- LWJGL's
+# macOS resolver hook, without which it dlsyms the wrapper image and misses
+# every entry point the wrapper forwards but does not export -- and resolves
+# backend GL names from the backend handle when its eglGetProcAddress cannot.
+# The dylib needs std::format's floating-point std::to_chars, which iOS only
+# ships from 16.3, so the binary is built with that deployment target and the
+# launcher only enables the wrapper on 16.3+.
+SFPEW_SRC := $(SOURCEDIR)/Natives/external/SimpleFPEWrapper
+dep_simplefpe:
+	echo '[Witch v$(VERSION)] dep_simplefpe - start'
+	mkdir -p "$(WORKINGDIR)"
+	@if [ -f "$(SFPEW_SRC)/CMakeLists.txt" ]; then \
+		if [ -e "$(SFPEW_SRC)/.git" ]; then \
+			if git -C "$(SFPEW_SRC)" apply --reverse --check "$(SOURCEDIR)/patches/SimpleFPEWrapper-loader-apple.patch" >/dev/null 2>&1; then \
+				echo '[Witch] SimpleFPEWrapper Apple loader patch already applied'; \
+			else \
+				git -C "$(SFPEW_SRC)" apply "$(SOURCEDIR)/patches/SimpleFPEWrapper-loader-apple.patch"; \
+			fi; \
+		fi; \
+		cmake -S "$(SFPEW_SRC)" -B "$(WORKINGDIR)/simplefpe" -G Ninja \
+			-DCMAKE_SYSTEM_NAME=iOS \
+			-DCMAKE_OSX_SYSROOT="$(SDKPATH)" \
+			-DCMAKE_OSX_ARCHITECTURES=arm64 \
+			-DCMAKE_OSX_DEPLOYMENT_TARGET=16.3 \
+			-DCMAKE_BUILD_TYPE=Release \
+			-DBUILD_TESTING=OFF \
+			-DSFPEW_PERF_COUNTERS=ON \
+			-DSFPEW_LTO=OFF && \
+		cmake --build "$(WORKINGDIR)/simplefpe" -j$(JOBS) --target SimpleFPEWrapper && \
+		cp "$(WORKINGDIR)/simplefpe/libSimpleFPEWrapper.dylib" "$(WORKINGDIR)/libSimpleFPEWrapper.dylib" && \
+		cp "$(WORKINGDIR)/simplefpe/libSimpleFPEWrapper.dylib" "$(SOURCEDIR)/Natives/resources/Frameworks/libSimpleFPEWrapper.dylib"; \
+		if [ -e "$(SFPEW_SRC)/.git" ]; then \
+			git -C "$(SFPEW_SRC)" apply --reverse "$(SOURCEDIR)/patches/SimpleFPEWrapper-loader-apple.patch" >/dev/null 2>&1 || true; \
+		fi; \
+	else \
+		echo '[Witch] SimpleFPEWrapper source missing (submodule not checked out) - using vendored libSimpleFPEWrapper.dylib'; \
+		cp "$(SOURCEDIR)/Natives/resources/Frameworks/libSimpleFPEWrapper.dylib" "$(WORKINGDIR)/libSimpleFPEWrapper.dylib"; \
+	fi
+	test -f "$(WORKINGDIR)/libSimpleFPEWrapper.dylib" || \
+		{ echo 'ERROR: libSimpleFPEWrapper.dylib missing'; exit 1; }
+	echo '[Witch v$(VERSION)] dep_simplefpe - end'
+
 TGLES_SRC ?= /Volumes/project/TGLES
 TGLMT_SRC ?= /Volumes/project/TGLMT
+GL4METAL_SRC ?= $(SOURCEDIR)/Natives/external/gl4metal
 dep_tglmt:
 	echo '[Witch v$(VERSION)] dep_tglmt - start'
 	mkdir -p "$(WORKINGDIR)"
@@ -543,6 +712,30 @@ dep_tglmt:
 	test -f "$(SOURCEDIR)/Natives/resources/Frameworks/libtglmt.dylib" || \
 		{ echo 'ERROR: libtglmt.dylib missing (set TGLMT_SRC or vendor the dylib)'; exit 1; }
 	echo '[Witch v$(VERSION)] dep_tglmt - end'
+
+dep_gl4metal:
+	echo '[Witch v$(VERSION)] dep_gl4metal - start'
+	mkdir -p "$(WORKINGDIR)"
+	if [ -f "$(GL4METAL_SRC)/CMakeLists.txt" ]; then \
+		cmake --fresh -S "$(GL4METAL_SRC)" -B "$(WORKINGDIR)/gl4metal-build" \
+			-DCMAKE_SYSTEM_NAME=iOS \
+			-DCMAKE_OSX_SYSROOT="$(SDKPATH)" \
+			-DCMAKE_OSX_ARCHITECTURES=arm64 \
+			-DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
+			-DCMAKE_BUILD_TYPE=Release && \
+		cmake --build "$(WORKINGDIR)/gl4metal-build" --config Release && \
+		cp "$(WORKINGDIR)/gl4metal-build/libgl4metal.dylib" \
+			"$(SOURCEDIR)/Natives/resources/Frameworks/libgl4metal.dylib" && \
+		cp "$(WORKINGDIR)/gl4metal-build/libgl4metal.dylib" \
+			"$(WORKINGDIR)/libgl4metal.dylib"; \
+	else \
+		echo '[Witch] GL4Metal source missing at $(GL4METAL_SRC), keeping vendored libgl4metal.dylib'; \
+		cp "$(SOURCEDIR)/Natives/resources/Frameworks/libgl4metal.dylib" \
+			"$(WORKINGDIR)/libgl4metal.dylib"; \
+	fi
+	test -f "$(SOURCEDIR)/Natives/resources/Frameworks/libgl4metal.dylib" || \
+		{ echo 'ERROR: libgl4metal.dylib missing (set GL4METAL_SRC or vendor the dylib)'; exit 1; }
+	echo '[Witch v$(VERSION)] dep_gl4metal - end'
 
 # MetalBridgeKit: macOS Metal API facade + A9 emulation services (BC decode,
 # tessellation, fences, sparse, argument replay) for Metal mods ported from
@@ -747,9 +940,9 @@ dep_angle:
 	cd "$$ANGLE_SRC" && \
 	mkdir -p out/ios-vulkan-arm64 out/ios-metal-arm64 && \
 	"$$(pwd)/buildtools/mac/gn" gen out/ios-vulkan-arm64 --args='target_os="ios" target_cpu="arm64" target_environment="device" ios_deployment_target="16.0" is_debug=false is_official_build=true chrome_pgo_phase=0 ios_enable_code_signing=false is_component_build=false symbol_level=0 angle_standalone=true angle_build_tests=false angle_enable_vulkan=true angle_shared_libvulkan=true angle_use_custom_libvulkan=true angle_enable_metal=false angle_enable_gl=false angle_enable_null=false angle_enable_wgpu=false angle_enable_swiftshader=false angle_enable_essl=false angle_enable_glsl=true angle_egl_dispatch_library="libGLESv2_angle_vulkan" treat_warnings_as_errors=false use_custom_libcxx=true clang_base_path="//third_party/llvm-build/Release+Asserts" enable_rust=false use_system_xcode=true enable_rust_cxx=false angle_enable_perfetto=false' && \
-	"$$(pwd)/third_party/ninja/ninja" -C out/ios-vulkan-arm64 -j4 libEGL libGLESv2 && \
+	"$$(pwd)/third_party/ninja/ninja" -C out/ios-vulkan-arm64 -j$(JOBS) libEGL libGLESv2 && \
 	"$$(pwd)/buildtools/mac/gn" gen out/ios-metal-arm64 --args='target_os="ios" target_cpu="arm64" target_environment="device" ios_deployment_target="16.0" is_debug=false is_official_build=true chrome_pgo_phase=0 ios_enable_code_signing=false is_component_build=false symbol_level=0 angle_standalone=true angle_build_tests=false angle_enable_vulkan=false angle_enable_metal=true angle_enable_gl=false angle_enable_null=false angle_enable_wgpu=false angle_enable_swiftshader=false angle_enable_essl=false angle_enable_glsl=true treat_warnings_as_errors=false use_custom_libcxx=true clang_base_path="//third_party/llvm-build/Release+Asserts" enable_rust=false use_system_xcode=true metal_preferred_client="native" angle_egl_dispatch_library="libGLESv2_angle_metal.dylib" enable_rust_cxx=false angle_enable_perfetto=false' && \
-	"$$(pwd)/third_party/ninja/ninja" -C out/ios-metal-arm64 -j4 libEGL libGLESv2 && \
+	"$$(pwd)/third_party/ninja/ninja" -C out/ios-metal-arm64 -j$(JOBS) libEGL libGLESv2 && \
 	cp out/ios-vulkan-arm64/libEGL.framework/libEGL "$(SOURCEDIR)/Natives/resources/Frameworks/libEGL_angle_vulkan" && \
 	cp out/ios-vulkan-arm64/libGLESv2.framework/libGLESv2 "$(SOURCEDIR)/Natives/resources/Frameworks/libGLESv2_angle_vulkan" && \
 	cp out/ios-vulkan-arm64/libvulkan.dylib "$(SOURCEDIR)/Natives/resources/Frameworks/" && \
@@ -763,7 +956,35 @@ dep_angle:
 	install_name_tool -id @rpath/libGLESv2_angle_metal.dylib "$(SOURCEDIR)/Natives/resources/Frameworks/libGLESv2_angle_metal.dylib"
 	echo '[Witch v$(VERSION)] dep_angle - end'
 
-assets: logos
+localizations:
+	echo '[Witch v$(VERSION)] localizations - start'
+	$(PYTHON) $(SOURCEDIR)/scripts/fill_localizations.py
+	echo '[Witch v$(VERSION)] localizations - end'
+
+localizations-dash:
+	@export LOCALIZATION_SOURCE="$$($(PYTHON) $(SOURCEDIR)/scripts/fill_localizations.py --print-source)"; \
+	$(PYTHON) $(SOURCEDIR)/scripts/build_dashboard.py \
+		--title "Witch localizations (src $$LOCALIZATION_SOURCE)" \
+		--jobs $(LOCALIZATION_JOBS) \
+		--inner-jobs 1 \
+		--keep-going \
+		--log-dir $(WORKINGDIR)/logs/localizations \
+		$(if $(filter 0,$(DASHBOARD)),--plain,) \
+		localizations-parallel
+
+localizations-parallel:
+	@:
+
+localizations-%:
+	@$(PYTHON) $(SOURCEDIR)/scripts/fill_localizations.py --only $* $(if $(LOCALIZATION_SOURCE),--source $(LOCALIZATION_SOURCE))
+
+localizations-check:
+	$(PYTHON) $(SOURCEDIR)/scripts/fill_localizations.py --stats --dry-run
+
+localizations-stats:
+	$(PYTHON) $(SOURCEDIR)/scripts/fill_localizations.py --stats
+
+assets:
 	echo '[Witch v$(VERSION)] assets - start'
 	@XCODE_DEV=$(shell xcode-select -p 2>/dev/null); \
 	if [ -n "$$XCODE_DEV" ] && [ -d "$$XCODE_DEV/Platforms/iPhoneOS.platform" ]; then \
@@ -779,23 +1000,22 @@ assets: logos
 	fi
 	echo '[Witch v$(VERSION)] assets - end'
 
-# Generate the legacy CFBundleIconFiles PNGs (AppIcon-Witch60x60@2x.png, ...)
-# from the master logos in Natives/logo/. The file names change when the
-# artwork changes so SpringBoard drops its stale icon cache after updates
-# (TrollStore installs reuse the same bundle id + icon paths otherwise).
-# APP_ICON=AppIcon-Development is set for development builds (GitHub
-# development workflow); it substitutes the dev logo in place of the official
-# blue one so non-release builds carry the dev branding.
+# Generate the legacy CFBundleIconFiles PNGs (including alternate icon) and
+# the in-app Minimal logo from the master logos in Natives/logo/. The file
+# names change when the artwork changes so SpringBoard drops its stale icon
+# cache after updates (TrollStore installs reuse the same bundle id + icon
+# paths otherwise).
 logos:
 	echo '[Witch v$(VERSION)] logos - start'
-	@if [ '$(APP_ICON)' = 'AppIcon-Development' ]; then \
-		PRIMARY="$(SOURCEDIR)/Natives/logo/logo-dev.png"; \
-	else \
-		PRIMARY="$(SOURCEDIR)/Natives/logo/logo-main-light.png"; \
-	fi; \
-	sips -z 120 120 "$$PRIMARY" --out $(SOURCEDIR)/Natives/resources/AppIcon-Witch60x60@2x.png >/dev/null; \
-	sips -z 152 152 "$$PRIMARY" --out $(SOURCEDIR)/Natives/resources/AppIcon-Witch76x76@2x~ipad.png >/dev/null; \
-	echo "[Witch v$(VERSION)] logos - done (primary=$$PRIMARY)"
+	@set -e; \
+	MINIMAL="$(SOURCEDIR)/Natives/logo/logo-minial.png"; \
+	CLASSIC="$(SOURCEDIR)/Natives/logo/logo-large.png"; \
+	sips -z 120 120 "$$MINIMAL" --out $(SOURCEDIR)/Natives/resources/AppIcon-WitchMinimal60x60@2x.png >/dev/null; \
+	sips -z 152 152 "$$MINIMAL" --out $(SOURCEDIR)/Natives/resources/AppIcon-WitchMinimal76x76@2x~ipad.png >/dev/null; \
+	sips -z 120 120 "$$CLASSIC" --out $(SOURCEDIR)/Natives/resources/AppIcon-WitchClassic60x60@2x.png >/dev/null; \
+	sips -z 152 152 "$$CLASSIC" --out $(SOURCEDIR)/Natives/resources/AppIcon-WitchClassic76x76@2x~ipad.png >/dev/null; \
+	sips -z 256 256 "$$MINIMAL" --out $(SOURCEDIR)/Natives/resources/logo-minimal.png >/dev/null; \
+	echo "[Witch v$(VERSION)] logos - done (primary=$$MINIMAL classic=$$CLASSIC)"
 	echo '[Witch v$(VERSION)] logos - end'
 
 lwgjl:
@@ -832,7 +1052,7 @@ lwgjl:
 	find "$$LWJGL41_DIR/bin/RELEASE" -name '*.jar' ! -name '*-natives-*' ! -name '*-sources.jar' -exec cp {} "$(SOURCEDIR)/JavaApp/libs/lwjgl41/" \; 2>/dev/null || true; \
 	echo '[Witch v$(VERSION)] lwgjl - end'
 
-jit-helper: native
+jit-helper:
 	echo '[Witch v$(VERSION)] jit-helper - start'
 	@if [ '$(PLATFORM)' != '2' ]; then \
 		echo 'Skipping Built-in StikJIT helper (iOS-only build)'; exit 0; \
@@ -854,18 +1074,39 @@ jit-helper: native
 	cp -R $(STIKJIT_XCFRAMEWORK)/ios-arm64/StikJIT.framework $(WORKINGDIR)/Witch.app/Frameworks/
 	echo '[Witch v$(VERSION)] jit-helper - end'
 
-payload: native dep_mg spvc dep_mobilegl dep_tgles dep_tglmt dep_metalbridge lwgjl java jre assets jit-helper
+ram-donor:
+	echo '[Witch v$(VERSION)] ram-donor - start'
+	@if [ '$(PLATFORM)' != '2' ]; then \
+		echo 'Skipping RAM donor helper (iOS-only build)'; exit 0; \
+	fi
+	@command -v xcodegen >/dev/null 2>&1 || { echo 'ERROR: xcodegen is required for the RAM donor helper (brew install xcodegen)'; exit 1; }
+	cd $(WITCH_RAM_DONOR_DIR) && xcodegen generate --quiet
+	cd $(WITCH_RAM_DONOR_DIR) && xcodebuild -project WitchRamDonor.xcodeproj -target WitchRamDonor \
+		-sdk iphoneos -configuration Release \
+		SYMROOT=$(WITCH_RAM_DONOR_BUILD)/sym OBJROOT=$(WITCH_RAM_DONOR_BUILD)/obj \
+		CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+		ONLY_ACTIVE_ARCH=NO ARCHS=arm64 build
+	mkdir -p $(WORKINGDIR)/Witch.app/PlugIns
+	rm -rf $(WORKINGDIR)/Witch.app/PlugIns/WitchRamDonor.appex
+	cp -R $(WITCH_RAM_DONOR_BUILD)/sym/Release-iphoneos/WitchRamDonor.appex $(WORKINGDIR)/Witch.app/PlugIns/
+	echo '[Witch v$(VERSION)] ram-donor - end'
+
+payload:
 	echo '[Witch v$(VERSION)] payload - start'
 	rm -f $(WORKINGDIR)/Witch.app/*.png
 	$(call METHOD_DIRCHECK,$(WORKINGDIR)/Witch.app/libs)
 	$(call METHOD_DIRCHECK,$(WORKINGDIR)/Witch.app/libs_caciocavallo)
 	$(call METHOD_DIRCHECK,$(WORKINGDIR)/Witch.app/libs_caciocavallo17)
+	mkdir -p $(WORKINGDIR)/Witch.app/Base.lproj
 	cp -R $(SOURCEDIR)/Natives/resources/en.lproj/LaunchScreen.storyboardc $(WORKINGDIR)/Witch.app/Base.lproj/ || exit 1
 	cp -R $(SOURCEDIR)/Natives/resources/* $(WORKINGDIR)/Witch.app/ || exit 1
 	if [ '$(PLATFORM)' = '2' ]; then \
 		mkdir -p $(WORKINGDIR)/Witch.app/PlugIns $(WORKINGDIR)/Witch.app/Frameworks; \
 		if [ ! -d '$(WORKINGDIR)/Witch.app/PlugIns/WitchJITHelper.appex' ]; then \
 			echo 'ERROR: WitchJITHelper.appex was not staged'; exit 1; \
+		fi; \
+		if [ ! -d '$(WORKINGDIR)/Witch.app/PlugIns/WitchRamDonor.appex' ]; then \
+			echo 'ERROR: WitchRamDonor.appex was not staged'; exit 1; \
 		fi; \
 		if [ ! -d '$(WORKINGDIR)/Witch.app/Frameworks/StikJIT.framework' ]; then \
 			echo 'ERROR: StikJIT.framework was not staged'; exit 1; \
@@ -921,14 +1162,32 @@ payload: native dep_mg spvc dep_mobilegl dep_tgles dep_tglmt dep_metalbridge lwg
 	   $(WORKINGDIR)/Witch.app/libs/lwjgl36_natives/libopenal.dylib
 	cp $(SOURCEDIR)/Natives/resources/Frameworks/libopenal.dylib \
 	   $(WORKINGDIR)/Witch.app/libs/lwjgl41_natives/libopenal.dylib
-	# LWJGL's libfreetype.dylib links CoreGraphics.framework (macOS-only).
-	# Replace with the JDK's freetype build which is statically compiled
-	# against iOS and doesn't need macOS frameworks.
-	cp $(SOURCEDIR)/depends/java-25-openjdk/lib/libfreetype.dylib \
+	# LWJGL's own libfreetype.dylib is a macOS-platform binary linking the
+	# versioned framework paths (/System/Library/Frameworks/*.framework/
+	# Versions/A/...), which dyld cannot resolve on iOS.
+	# The JDK runtime's freetype is tagged IOS but is built without the
+	# optional modules (BDF, PFR, cache, gzip, GX, OpenType, classic kern).
+	# LWJGL's bindings treat every FT_* symbol as required, so the FreeType
+	# Functions class initializer dies with "A required function is
+	# missing: FT_Get_BDF_Charset_ID", the font reload aborts (every glyph
+	# renders as a box) and the game later crashes in entity rendering.
+	# Use the full-featured, iOS-platform freetype kept in Natives/resources:
+	# built from freetype 2.13.3 with the iOS SDK (arm64, armv8.0 baseline,
+	# all modules enabled), so it is safe on A10/A11 and exports every
+	# LWJGL-required symbol with flat iOS framework paths.
+	@vtool -show-build $(SOURCEDIR)/Natives/resources/Frameworks/libfreetype.dylib 2>/dev/null | \
+		grep -q 'platform IOS' || \
+		{ echo 'ERROR: Natives/resources/Frameworks/libfreetype.dylib is not an iOS binary'; exit 1; }
+	@for sym in FT_Get_BDF_Charset_ID FT_Get_PFR_Metrics FT_TrueTypeGX_Validate FTC_Manager_New FT_Stream_OpenGzip FT_Error_String; do \
+		dyld_info -exports $(SOURCEDIR)/Natives/resources/Frameworks/libfreetype.dylib 2>/dev/null | \
+			grep -q " _$$sym$$" || \
+			{ echo "ERROR: Natives/resources/Frameworks/libfreetype.dylib is missing $$sym; LWJGL FreeType init will fail and MC fonts break"; exit 1; }; \
+	done
+	cp $(SOURCEDIR)/Natives/resources/Frameworks/libfreetype.dylib \
 	   $(WORKINGDIR)/Witch.app/libs/lwjgl33_natives/libfreetype.dylib
-	cp $(SOURCEDIR)/depends/java-25-openjdk/lib/libfreetype.dylib \
+	cp $(SOURCEDIR)/Natives/resources/Frameworks/libfreetype.dylib \
 	   $(WORKINGDIR)/Witch.app/libs/lwjgl36_natives/libfreetype.dylib
-	cp $(SOURCEDIR)/depends/java-25-openjdk/lib/libfreetype.dylib \
+	cp $(SOURCEDIR)/Natives/resources/Frameworks/libfreetype.dylib \
 	   $(WORKINGDIR)/Witch.app/libs/lwjgl41_natives/libfreetype.dylib
 	# LWJGL 3.4.x SDL binding (org.lwjgl.sdl.SDL) loads "SDL3"; provide the
 	# prebuilt iOS arm64 libSDL3 from amethyst-prebuilt-libraries in every
@@ -951,6 +1210,16 @@ payload: native dep_mg spvc dep_mobilegl dep_tgles dep_tglmt dep_metalbridge lwg
 	cp -R $(WORKINGDIR)/Witch.app $(OUTPUTDIR)/Payload
 	if [ '$(SLIMMED_ONLY)' != '1' ]; then \
 		cp -R $(OUTPUTDIR)/java_runtimes $(OUTPUTDIR)/Payload/Witch.app; \
+	fi
+	# Stamp the resolved version into the copied bundle before signing. The
+	# source Natives/Info.plist keeps the base semver; dev builds get the full
+	# X.Y.Z-dev-build.N string and a numeric CFBundleVersion.
+	$(APPLY_VERSION) --plist "$(OUTPUTDIR)/Payload/Witch.app/Info.plist" --version "$(VERSION)" --build "$(BUILD_NUMBER)" || exit 1
+	if [ -f "$(OUTPUTDIR)/Payload/Witch.app/PlugIns/WitchJITHelper.appex/Info.plist" ]; then \
+		$(APPLY_VERSION) --plist "$(OUTPUTDIR)/Payload/Witch.app/PlugIns/WitchJITHelper.appex/Info.plist" --version "$(VERSION)" --build "$(BUILD_NUMBER)" || exit 1; \
+	fi
+	if [ -f "$(OUTPUTDIR)/Payload/Witch.app/PlugIns/WitchRamDonor.appex/Info.plist" ]; then \
+		$(APPLY_VERSION) --plist "$(OUTPUTDIR)/Payload/Witch.app/PlugIns/WitchRamDonor.appex/Info.plist" --version "$(VERSION)" --build "$(BUILD_NUMBER)" || exit 1; \
 	fi
 	python3 $(SOURCEDIR)/scripts/inject_oauth_schemes.py "$(OUTPUTDIR)/Payload/Witch.app/Info.plist" "$(WITCH_GOOGLE_DRIVE_CLIENT_ID)" "$(WITCH_DROPBOX_APP_KEY)" || exit 1
 	# Always run the platform retag FIRST before signing so CodeResources hashes stay intact.
@@ -977,8 +1246,15 @@ payload: native dep_mg spvc dep_mobilegl dep_tgles dep_tglmt dep_metalbridge lwg
 	if [ -d $(OUTPUTDIR)/Payload/Witch.app/Frameworks/StikJIT.framework ]; then \
 		ldid -S $(OUTPUTDIR)/Payload/Witch.app/Frameworks/StikJIT.framework || exit 1; \
 	fi
+	if [ -d $(OUTPUTDIR)/Payload/Witch.app/Frameworks/LiquidGlassKit.framework ]; then \
+		rm -rf $(OUTPUTDIR)/Payload/Witch.app/Frameworks/LiquidGlassKit.framework/_CodeSignature; \
+		ldid -S $(OUTPUTDIR)/Payload/Witch.app/Frameworks/LiquidGlassKit.framework || exit 1; \
+	fi
 	if [ -d $(OUTPUTDIR)/Payload/Witch.app/PlugIns/WitchJITHelper.appex ]; then \
 		ldid -S $(OUTPUTDIR)/Payload/Witch.app/PlugIns/WitchJITHelper.appex || exit 1; \
+	fi
+	if [ -d $(OUTPUTDIR)/Payload/Witch.app/PlugIns/WitchRamDonor.appex ]; then \
+		ldid -S $(OUTPUTDIR)/Payload/Witch.app/PlugIns/WitchRamDonor.appex || exit 1; \
 	fi
 	ldid -S $(OUTPUTDIR)/Payload/Witch.app;
 	if [ '$(TROLLSTORE_JIT_ENT)' == '1' ]; then \
@@ -1005,6 +1281,11 @@ deploy:
 			sudo cp -R $(WORKINGDIR)/Witch.app/PlugIns/WitchJITHelper.appex $(PREFIX)Applications/Witch.app/PlugIns/ || exit 1; \
 			sudo cp -R $(WORKINGDIR)/Witch.app/Frameworks/StikJIT.framework $(PREFIX)Applications/Witch.app/Frameworks/ || exit 1; \
 		fi; \
+		if [ -d $(WORKINGDIR)/Witch.app/PlugIns/WitchRamDonor.appex ]; then \
+			sudo mkdir -p $(PREFIX)Applications/Witch.app/PlugIns; \
+			sudo rm -rf $(PREFIX)Applications/Witch.app/PlugIns/WitchRamDonor.appex; \
+			sudo cp -R $(WORKINGDIR)/Witch.app/PlugIns/WitchRamDonor.appex $(PREFIX)Applications/Witch.app/PlugIns/ || exit 1; \
+		fi; \
 		sudo mv $(WORKINGDIR)/Witch.app/Witch $(PREFIX)Applications/Witch.app/Witch || exit 1; \
 		sudo mv $(SOURCEDIR)/JavaApp/build/*.jar $(PREFIX)Applications/Witch.app/libs/ || exit 1; \
 		cd $(PREFIX)Applications/Witch.app/Frameworks || exit 1; \
@@ -1025,7 +1306,7 @@ deploy:
 	fi
 	echo '[Witch v$(VERSION)] deploy - end'
 
-package: payload
+package:
 	echo '[Witch v$(VERSION)] package - start'
 	if [ '$(TEAMID)' != '-1' ] && [ '$(SIGNING_TEAMID)' != '-1' ] && [ -f '$(PROVISIONING)' ] && [ '$(DETECTPLAT)' = 'Darwin' ]; then \
 		printf '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0">\n<dict>\n	<key>application-identifier</key>\n	<string>$(TEAMID).org.angelauramc.amethyst</string>\n	<key>com.apple.developer.team-identifier</key>\n	<string>$(TEAMID)</string>\n	<key>get-task-allow</key>\n	<true/>\n	<key>keychain-access-groups</key>\n	<array>\n	<string>$(TEAMID).*</string>\n	<string>com.apple.token</string>\n	</array>\n</dict>\n</plist>' > entitlements.codesign.xml; \
@@ -1039,7 +1320,7 @@ package: payload
 	zip --symlinks -r $(OUTPUTDIR)/java_runtimes.zip java_runtimes; \
 	echo '[Witch v$(VERSION)] package - end'
 	
-dsym: payload
+dsym:
 	echo '[Witch v$(VERSION)] dsym - start'
 	dsymutil --arch arm64 $(OUTPUTDIR)/Payload/Witch.app/Witch; \
 	rm -rf $(OUTPUTDIR)/Witch.dSYM; \
@@ -1055,14 +1336,29 @@ codesign:
 		codesign --remove-signature $(OUTPUTDIR)/Payload/Witch.app/Frameworks/StikJIT.framework || true; \
 		codesign -f -s $(SIGNING_TEAMID) --generate-entitlement-der $(OUTPUTDIR)/Payload/Witch.app/Frameworks/StikJIT.framework || exit 1; \
 	fi
+	if [ -d $(OUTPUTDIR)/Payload/Witch.app/Frameworks/LiquidGlassKit.framework ]; then \
+		codesign --remove-signature $(OUTPUTDIR)/Payload/Witch.app/Frameworks/LiquidGlassKit.framework || true; \
+		codesign -f -s $(SIGNING_TEAMID) --generate-entitlement-der $(OUTPUTDIR)/Payload/Witch.app/Frameworks/LiquidGlassKit.framework || exit 1; \
+	fi
 	if [ -d $(OUTPUTDIR)/Payload/Witch.app/PlugIns/WitchJITHelper.appex ]; then \
 		cp '$(PROVISIONING)' $(OUTPUTDIR)/Payload/Witch.app/PlugIns/WitchJITHelper.appex/embedded.mobileprovision || true; \
 		codesign --remove-signature $(OUTPUTDIR)/Payload/Witch.app/PlugIns/WitchJITHelper.appex || true; \
 		codesign -f -s $(SIGNING_TEAMID) --generate-entitlement-der $(OUTPUTDIR)/Payload/Witch.app/PlugIns/WitchJITHelper.appex || exit 1; \
 	fi
+	if [ -d $(OUTPUTDIR)/Payload/Witch.app/PlugIns/WitchRamDonor.appex ]; then \
+		cp '$(PROVISIONING)' $(OUTPUTDIR)/Payload/Witch.app/PlugIns/WitchRamDonor.appex/embedded.mobileprovision || true; \
+		codesign --remove-signature $(OUTPUTDIR)/Payload/Witch.app/PlugIns/WitchRamDonor.appex || true; \
+		codesign -f -s $(SIGNING_TEAMID) --generate-entitlement-der $(OUTPUTDIR)/Payload/Witch.app/PlugIns/WitchRamDonor.appex || exit 1; \
+	fi
 	$(call METHOD_MACHO_JRE,$(OUTPUTDIR)/Payload/Witch.app,$(call METHOD_CODESIGN,$(SIGNING_TEAMID),$$file))
 	$(call METHOD_MACHO_JRE,$(OUTPUTDIR)/java_runtimes,$(call METHOD_CODESIGN,$(SIGNING_TEAMID),$$file))
 	echo '[Witch v$(VERSION)] codesign - end'
+
+macos-core:
+	python3 $(SOURCEDIR)/macos/build_core.py --arch $(MACOS_CORE_ARCH)
+
+macos-core-universal:
+	python3 $(SOURCEDIR)/macos/build_core.py --arch universal
 
 clean:
 	echo '[Witch v$(VERSION)] clean - start'
@@ -1073,4 +1369,4 @@ clean:
 
 		
 
-.PHONY: all clean check native java jre lwgjl dep_mg dep_mobilegl dep_tgles dep_tglmt dep_metalbridge dep_moltenvk dep_moltenvk12 dep_mesa_zink dep_kkosmic dep_angle assets payload package dsym deploy help codesign
+.PHONY: all dash dev rebuild graph clean check macos-core macos-core-universal native java jre jre-fetch jre-download verify-jres lwgjl spvc dep_mg dep_mobilegl dep_simplefpe dep_tgles dep_tglmt dep_gl4metal dep_metalbridge dep_moltenvk dep_moltenvk12 dep_mesa_zink dep_kkosmic dep_angle assets localizations localizations-dash localizations-parallel localizations-check localizations-stats payload package dsym deploy help codesign jit-helper ram-donor

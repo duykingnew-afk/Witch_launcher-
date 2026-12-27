@@ -12,6 +12,10 @@
 @implementation PLPreferences
 
 + (id)defaultPrefForGlobal:(BOOL)global {
+    // Match the region's usual unit instead of forcing Celsius on users who
+    // read Fahrenheit. NSLocaleCountryCode works back to the deployment target.
+    NSString *country = [[NSLocale.currentLocale objectForKey:NSLocaleCountryCode] uppercaseString];
+    NSString *defaultWidgetTempUnit = [country isEqualToString:@"US"] ? @"f" : @"c";
     // Preferences that can be isolated
     NSMutableDictionary<NSString *, NSMutableDictionary *> *defaults = @{
         @"general": @{
@@ -19,18 +23,49 @@
             @"cosmetica": @YES,
             @"debug_logging": @(WitchFeatureDefaultEnabled(@"logs")),
             @"liquid_glass": @NO,
+            @"liquid_glass_buttons": @NO,
+            @"liquid_glass_use_cpu": @NO,
             @"auto_hide_launching": @YES,
             @"widget_menu": @NO,
-            @"widget_show_fps": @NO,
+            @"widget_design": @"sleek-compact",
+            @"widget_show_fps": @YES,
+            @"widget_show_low1": @YES,
+            @"widget_show_low01": @NO,
+            @"widget_show_frametime": @YES,
+            @"widget_show_fps_graph": @YES,
+            @"widget_graph_style": @"line",
+            @"widget_window": @(30),
+            @"widget_low_window": @(30),
+            @"widget_low_mode": @"average",
+            @"widget_include_fg": @NO,
+            @"widget_target_fps": @(60),
+            @"widget_show_target": @YES,
+            @"widget_usage_warn": @(75),
+            @"widget_usage_critical": @(90),
+            @"widget_fps_warn": @(55),
+            @"widget_fps_critical": @(30),
+            @"widget_soc_temp_warn": @(75),
+            @"widget_soc_temp_critical": @(90),
+            @"widget_batt_temp_warn": @(38),
+            @"widget_batt_temp_critical": @(42),
+            @"widget_batt_warn": @(20),
+            @"widget_batt_critical": @(10),
+            @"widget_ping_good": @(50),
+            @"widget_ping_warn": @(100),
+            @"widget_show_cores": @NO,
+            @"widget_show_thermal": @NO,
+            @"widget_show_ping": @NO,
+            @"widget_show_network": @NO,
+            @"widget_ping_target": @"1.1.1.1:443",
             @"widget_show_cpu": @NO,
             @"widget_show_gpu": @NO,
             @"widget_show_temp": @NO,
-            @"widget_temp_unit": @"c",
+            @"widget_temp_unit": defaultWidgetTempUnit,
             @"widget_show_batt": @NO,
             @"widget_show_fgfps": @NO,
             @"widget_show_clock": @NO,
             @"widget_show_lowpower": @NO,
-            @"widget_bg_opacity": @(0),
+            @"widget_bg_opacity": @(40),
             @"widget_ram_style": @"none",
             @"widget_cpu_style": @"percent",
             @"widget_scale": @(100),
@@ -46,6 +81,9 @@
             // Slow auto-roll of the log text (splash panel + in-game overlay).
             @"log_auto_scroll": @YES,
             @"log_scroll_speed": @(1.0),
+            // Marquee for any single-line label whose text is wider than the
+            // label (Settings > Appearance). Off by default; opt-in.
+            @"marquee_enabled": @NO,
         }.mutableCopy,
         @"profile": @{
             // Legacy tab-bar position. The live setting is the per-orientation
@@ -70,9 +108,10 @@
             @"vsync": @NO,
             @"max_framerate": @"0",
             // Uncapped present: lets the render loop run faster than the panel
-            // refresh (the extra frames are dropped at present time). Default
-            // OFF so the stock behaviour stays display-paced.
-            @"uncapped": @NO
+            // refresh; frames that find no drawable are dropped at present
+            // time. Default ON so no renderer is pinned to the panel refresh
+            // by -[CAMetalLayer nextDrawable].
+            @"uncapped": @YES
         }.mutableCopy,
         @"control": @{
             @"default_ctrl": @"default.json",
@@ -90,9 +129,14 @@
             // system reports, "vi" always applies the Vietnamese (Telex) rules
             // and "en" never does.
             @"keyboard_input_mode": @"auto",
+            @"two_finger_keyboard": @NO,
+            @"floating_keyboard": @NO,
+            @"floating_keyboard_frame": @"",
             @"disable_haptics": @NO,
             @"slideable_hotbar": @YES,
             @"press_duration": @(400),
+            @"show_taps": @NO,
+            @"show_taps_style": @"dot",
             @"button_scale": @(100),
             @"mouse_scale": @(100),
             @"mouse_speed": @(100),
@@ -150,7 +194,15 @@
             @"env_variables": @"",
             @"lwjgl_version": @"(auto)",
             @"auto_ram": @(!getEntitlementValue(@"com.apple.private.memorystatus")),
-            @"allocated_memory": [NSNumber numberWithFloat:roundf((NSProcessInfo.processInfo.physicalMemory / 1048576) * 0.25)]
+            @"heap_memory": [NSNumber numberWithFloat:roundf((NSProcessInfo.processInfo.physicalMemory / 1048576) * 0.25)],
+            @"native_memory": @832,
+            @"allocated_memory": [NSNumber numberWithFloat:roundf((NSProcessInfo.processInfo.physicalMemory / 1048576) * 0.25) + 832],
+            // JDK 8 code cache (MB): pre-committed at VM init so the classic
+            // JIT path never needs a mid-load expansion (which failed on iOS).
+            // Auto keeps the previous fixed 128 MB pre-commit; turning it off
+            // uses code_cache_size (32..512 MB).
+            @"code_cache_auto": @YES,
+            @"code_cache_size": @(128)
         }.mutableCopy,
         @"mobileglues": @{
             // Backend picker is the single source of truth:
@@ -218,6 +270,13 @@
             @"shader_cache": @(0),
             @"r11g11b10f_fallback": @NO
         }.mutableCopy,
+        // SimpleFPEWrapper (fixed-function OpenGL -> GLES) over any EGL
+        // renderer (MobileGL, MobileGlues, ANGLE, LTW, Mesa EGL).
+        // Global default; each profile can override with its "simplefpe" key.
+        // Key MUST exist here or setObject silently drops writes.
+        @"simplefpe": @{
+            @"enabled": @NO
+        }.mutableCopy,
         // Renderer TGLMT (libtglmt.dylib). Key PHẢI có sẵn ở đây, nếu không
         // PLPreferences setObject sẽ không tạo được mục mới và setting ghi im lặng.
         // Env do TGLMTConfig apply khi khởi động game (không phải lúc bấm UI).
@@ -226,6 +285,27 @@
             @"frames_in_flight": @(4),
             @"buf_pool_slots": @(4),
             @"pool_mb": @(192)
+        }.mutableCopy,
+        @"gl4metal": @{
+            @"disable_metal4": @NO,
+            @"diagnostics": @NO,
+            @"dump_shaders": @NO,
+            @"trace_metal4": @NO,
+            @"trace_memory": @NO,
+            @"trace_buffer_uploads": @NO,
+            @"trace_render_passes": @NO,
+            @"trace_render_pass_details": @NO,
+            @"trace_render_pass_transitions": @NO,
+            @"trace_draw_buffers": @NO,
+            @"trace_draw_labels": @NO,
+            @"trace_texture_copies": @NO,
+            @"trace_texture_swizzle": @NO,
+            @"trace_fbo_map": @NO,
+            @"validate_vertex_fetch": @NO,
+            @"trace_vertex_bindings": @NO,
+            @"trace_vertex_fetch": @NO,
+            @"trace_vertex_samplers": @NO,
+            @"trace_fragment_samplers": @NO
         }.mutableCopy,
         @"witch": @{
             @"server_enabled": @YES,
@@ -318,7 +398,7 @@
         defaults[@"launcher"] = @{
             @"language": @"auto",
             @"theme": @"System",
-            @"logo_style": (CONFIG_RELEASE ? @"purple" : @"dev"),
+            @"logo_style": @"minimal",
             @"update_channel": @(0)
         }.mutableCopy;
         defaults[@"witch"][@"update_last_prompt"] = @(0);
@@ -328,7 +408,11 @@
             @"api_key": @""
         }.mutableCopy;
         defaults[@"warnings"] = @{
-            @"local_warn": @YES
+            @"local_warn": @YES,
+            // YES = never show the in-game RAM-full warning dialog. Settable
+            // from Settings > Game and from the dialog's own checkbox;
+            // turning it back OFF in Settings re-enables the dialog.
+            @"ram_never_warn": @NO
         }.mutableCopy;
         // TODO: isolate this or add account picker into profile editor(?)
         defaults[@"internal"][@"selected_account"] = @"";
@@ -465,12 +549,44 @@
         }
     }
 
+    // Split the old "allocated_memory" (which meant JVM heap) into the new
+    // heap + native budgets. Once heap_memory exists this block is a no-op.
+    if ([pref[@"java"] isKindOfClass:NSMutableDictionary.class] &&
+        !pref[@"java"][@"heap_memory"]) {
+        NSMutableDictionary *java = pref[@"java"];
+        const float physicalMB = NSProcessInfo.processInfo.physicalMemory / 1048576.0;
+        float nativeMB = [java[@"native_memory"] floatValue];
+        if (nativeMB < 704.0) {
+            nativeMB = 832.0;
+        }
+        float heapMB = [java[@"allocated_memory"] floatValue];
+        if (heapMB <= 0.0) {
+            heapMB = roundf(physicalMB * 0.25);
+        }
+        const float maxHeapMB = MAX(384.0, physicalMB * 0.90 - nativeMB);
+        heapMB = MIN(MAX(heapMB, 384.0), maxHeapMB);
+        java[@"native_memory"] = @(nativeMB);
+        java[@"heap_memory"] = @(heapMB);
+        java[@"allocated_memory"] = @(heapMB + nativeMB);
+        NSLog(@"[PLPreferences] Migrated RAM split: heap=%.0f native=%.0f total=%.0f",
+              heapMB, nativeMB, heapMB + nativeMB);
+    }
+
     // One-time migration: mark as done so this block never runs again.
     // Previously forced-overwrote user values; now respects stored preferences.
     NSMutableDictionary *internal = pref[@"internal"];
     if ([internal isKindOfClass:[NSMutableDictionary class]] &&
         ![internal[@"mg_apple_defaults_v1"] boolValue]) {
         internal[@"mg_apple_defaults_v1"] = @YES;
+    }
+
+    // The marquee shipped enabled by default; reset it once so installs that
+    // ran the previous build pick up the new opt-in default. Manual toggles
+    // made after this migration are preserved.
+    if ([internal isKindOfClass:[NSMutableDictionary class]] &&
+        ![internal[@"marquee_off_default_v1"] boolValue]) {
+        pref[@"general"][@"marquee_enabled"] = @NO;
+        internal[@"marquee_off_default_v1"] = @YES;
     }
 
     return pref;
@@ -545,7 +661,7 @@
         } else {
             [self saveGlobalPref];
         }
-        NSLog(@"[PLPreferences] Created new preference %@ = %@", key, value);
+        NSLog(@"[PLPreferences] Created new preference %@", key);
         return YES;
     }
     NSLog(@"[PLPreferences] Setter could not find preference %@", key);

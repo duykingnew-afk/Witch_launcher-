@@ -1,6 +1,10 @@
 #import "SettingsViewController.h"
+#import "MainCoordinator.h"
+#import "AmethystGlassControl.h"
+#import "AmethystFloatingKeyboard.h"
 #import "ThemeManager.h"
 #import "LauncherPreferences.h"
+#import "LauncherLogoManager.h"
 #import "utils.h"
 #import "HapticManager.h"
 #import "ios_uikit_bridge.h"
@@ -10,8 +14,14 @@
 #import "CustomControlsViewController.h"
 #import "AmethystBlurView.h"
 #import "UIView+LiquidGlass.h"
+#import "UIButton+AmethystGlass.h"
 #import "AppSheet.h"
+#import "DebugServer.h"
 #import "FontManager.h"
+#import "UILabel+AmethystMarquee.h"
+#import "system_monitor.h"
+#import "RamDonor/WitchRamDonor.h"
+#import "RamDonor/WitchRamBudget.h"
 #import <PhotosUI/PhotosUI.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
@@ -102,6 +112,7 @@ static BOOL isPercentPrefKey(NSString *key) {
     [self setup];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(updateColors) name:ThemeDidChangeNotification object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(creditsDidUpdate) name:CreditsDidUpdateNotification object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(reloadTables) name:LauncherLogoDidChangeNotification object:nil];
     [self updateColors];
 }
 
@@ -128,6 +139,104 @@ static BOOL isPercentPrefKey(NSString *key) {
         return @{@"type": @"label", @"label": localize(titleKey, nil)};
     };
 
+    // Temperature is only offered when the device exposes a readable sensor.
+    // Some iPhones publish no SoC die channel and no battery gauge; showing a
+    // switch that can never produce a number would be a dead setting.
+    BOOL tempAvailable = tm_temperature_available() != 0;
+    NSMutableArray *widgetItems = [NSMutableArray arrayWithArray:@[
+        @{@"type": @"switch", @"label": localize(@"preference.title.widget_menu", nil), @"key": @"general.widget_menu"},
+        header(@"settings.group.widget_layout"),
+        @{@"type": @"picker", @"label": localize(@"preference.title.widget_design", nil), @"key": @"general.widget_design", @"default": @"sleek-compact", @"options": @[
+            @{@"key": @"sleek-compact", @"name": localize(@"preference.title.widget_design.sleek_compact", nil)},
+            @{@"key": @"simple-sleek", @"name": localize(@"preference.title.widget_design.simple_sleek", nil)},
+            @{@"key": @"sleek", @"name": localize(@"preference.title.widget_design.sleek", nil)},
+            @{@"key": @"sleek-meters", @"name": localize(@"preference.title.widget_design.sleek_meters", nil)},
+            @{@"key": @"sleek-rings", @"name": localize(@"preference.title.widget_design.sleek_rings", nil)},
+            @{@"key": @"sleek-side", @"name": localize(@"preference.title.widget_design.sleek_side", nil)},
+            @{@"key": @"performance", @"name": localize(@"preference.title.widget_design.performance", nil)},
+            @{@"key": @"minibar", @"name": localize(@"preference.title.widget_design.minibar", nil)},
+            @{@"key": @"island", @"name": localize(@"preference.title.widget_design.island", nil)},
+            @{@"key": @"island-time", @"name": localize(@"preference.title.widget_design.island_time", nil)},
+            @{@"key": @"card", @"name": localize(@"preference.title.widget_design.card", nil)},
+            @{@"key": @"notch", @"name": localize(@"preference.title.widget_design.notch", nil)},
+            @{@"key": @"tv-pill", @"name": localize(@"preference.title.widget_design.tv_pill", nil)},
+            @{@"key": @"tv-line", @"name": localize(@"preference.title.widget_design.tv_line", nil)},
+            @{@"key": @"tv-box", @"name": localize(@"preference.title.widget_design.tv_box", nil)},
+            @{@"key": @"tv-side", @"name": localize(@"preference.title.widget_design.tv_side", nil)},
+        ]},
+        @{@"type": @"slider", @"label": localize(@"preference.title.widget_size", nil), @"key": @"general.widget_scale", @"min": @50, @"max": @200, @"suffix": @"%"},
+        @{@"type": @"slider", @"label": localize(@"preference.title.widget_bg_opacity", nil), @"key": @"general.widget_bg_opacity", @"min": @0, @"max": @80, @"suffix": @"%"},
+
+        header(@"settings.group.widget_graph"),
+        @{@"type": @"picker", @"label": localize(@"preference.title.widget_graph_style", nil), @"key": @"general.widget_graph_style", @"default": @"line", @"options": @[
+            @{@"key": @"line", @"name": localize(@"preference.title.widget_graph_style.line", nil)},
+            @{@"key": @"bars", @"name": localize(@"preference.title.widget_graph_style.bars", nil)},
+            @{@"key": @"off", @"name": localize(@"preference.title.widget_graph_style.off", nil)},
+        ]},
+        @{@"type": @"slider", @"label": localize(@"preference.title.widget_window", nil), @"key": @"general.widget_window", @"min": @5, @"max": @120, @"suffix": @"s"},
+        @{@"type": @"slider", @"label": localize(@"preference.title.widget_low_window", nil), @"key": @"general.widget_low_window", @"min": @5, @"max": @120, @"suffix": @"s"},
+        @{@"type": @"picker", @"label": localize(@"preference.title.widget_low_mode", nil), @"key": @"general.widget_low_mode", @"default": @"average", @"options": @[
+            @{@"key": @"average", @"name": localize(@"preference.title.widget_low_mode.average", nil)},
+            @{@"key": @"percentile", @"name": localize(@"preference.title.widget_low_mode.percentile", nil)},
+        ]},
+        @{@"type": @"slider", @"label": localize(@"preference.title.widget_target_fps", nil), @"key": @"general.widget_target_fps", @"min": @30, @"max": @240, @"suffix": @"fps"},
+        @{@"type": @"switch", @"label": localize(@"preference.title.widget_show_target", nil), @"key": @"general.widget_show_target"},
+        @{@"type": @"switch", @"label": localize(@"preference.title.widget_include_fg", nil), @"key": @"general.widget_include_fg"},
+
+        header(@"settings.group.widget_thresholds"),
+        @{@"type": @"slider", @"label": localize(@"preference.title.widget_usage_warn", nil), @"key": @"general.widget_usage_warn", @"min": @1, @"max": @99, @"suffix": @"%"},
+        @{@"type": @"slider", @"label": localize(@"preference.title.widget_usage_critical", nil), @"key": @"general.widget_usage_critical", @"min": @2, @"max": @100, @"suffix": @"%"},
+        @{@"type": @"slider", @"label": localize(@"preference.title.widget_fps_warn", nil), @"key": @"general.widget_fps_warn", @"min": @2, @"max": @240, @"suffix": @"fps"},
+        @{@"type": @"slider", @"label": localize(@"preference.title.widget_fps_critical", nil), @"key": @"general.widget_fps_critical", @"min": @1, @"max": @239, @"suffix": @"fps"},
+        @{@"type": @"slider", @"label": localize(@"preference.title.widget_soc_temp_warn", nil), @"key": @"general.widget_soc_temp_warn", @"min": @20, @"max": @120, @"suffix": @"°C"},
+        @{@"type": @"slider", @"label": localize(@"preference.title.widget_soc_temp_critical", nil), @"key": @"general.widget_soc_temp_critical", @"min": @21, @"max": @125, @"suffix": @"°C"},
+        @{@"type": @"slider", @"label": localize(@"preference.title.widget_batt_temp_warn", nil), @"key": @"general.widget_batt_temp_warn", @"min": @20, @"max": @80, @"suffix": @"°C"},
+        @{@"type": @"slider", @"label": localize(@"preference.title.widget_batt_temp_critical", nil), @"key": @"general.widget_batt_temp_critical", @"min": @21, @"max": @85, @"suffix": @"°C"},
+        @{@"type": @"slider", @"label": localize(@"preference.title.widget_batt_warn", nil), @"key": @"general.widget_batt_warn", @"min": @1, @"max": @99, @"suffix": @"%"},
+        @{@"type": @"slider", @"label": localize(@"preference.title.widget_batt_critical", nil), @"key": @"general.widget_batt_critical", @"min": @0, @"max": @98, @"suffix": @"%"},
+        @{@"type": @"slider", @"label": localize(@"preference.title.widget_ping_good", nil), @"key": @"general.widget_ping_good", @"min": @1, @"max": @1000, @"suffix": @"ms"},
+        @{@"type": @"slider", @"label": localize(@"preference.title.widget_ping_warn", nil), @"key": @"general.widget_ping_warn", @"min": @2, @"max": @2000, @"suffix": @"ms"},
+
+        header(@"settings.group.widget_metrics"),
+        @{@"type": @"switch", @"label": localize(@"preference.title.widget_show_fps", nil), @"key": @"general.widget_show_fps"},
+        @{@"type": @"switch", @"label": localize(@"preference.title.widget_show_low1", nil), @"key": @"general.widget_show_low1"},
+        @{@"type": @"switch", @"label": localize(@"preference.title.widget_show_low01", nil), @"key": @"general.widget_show_low01"},
+        @{@"type": @"switch", @"label": localize(@"preference.title.widget_show_frametime", nil), @"key": @"general.widget_show_frametime"},
+        @{@"type": @"switch", @"label": localize(@"preference.title.widget_show_fps_graph", nil), @"key": @"general.widget_show_fps_graph"},
+        @{@"type": @"switch", @"label": localize(@"preference.title.widget_show_fgfps", nil), @"key": @"general.widget_show_fgfps"},
+        @{@"type": @"picker", @"label": localize(@"preference.title.widget_ram_style", nil), @"key": @"general.widget_ram_style", @"default": @"none", @"options": @[
+            @{@"key": @"none", @"name": localize(@"preference.title.widget_ram_style.none", nil)},
+            @{@"key": @"text", @"name": localize(@"preference.title.widget_ram_style.text", nil)},
+            @{@"key": @"bar", @"name": localize(@"preference.title.widget_ram_style.bar", nil)},
+        ]},
+        @{@"type": @"switch", @"label": localize(@"preference.title.widget_show_cpu", nil), @"key": @"general.widget_show_cpu"},
+        @{@"type": @"picker", @"label": localize(@"preference.title.widget_cpu_style", nil), @"key": @"general.widget_cpu_style", @"default": @"percent", @"options": @[
+            @{@"key": @"bars", @"name": localize(@"preference.title.widget_cpu_style.bars", nil)},
+            @{@"key": @"percent", @"name": localize(@"preference.title.widget_cpu_style.percent", nil)},
+            @{@"key": @"ring", @"name": localize(@"preference.title.widget_cpu_style.ring", nil)},
+        ]},
+        @{@"type": @"switch", @"label": localize(@"preference.title.widget_show_cores", nil), @"key": @"general.widget_show_cores"},
+        @{@"type": @"switch", @"label": localize(@"preference.title.widget_show_gpu", nil), @"key": @"general.widget_show_gpu"},
+    ]];
+    if (tempAvailable) {
+        [widgetItems addObject:@{@"type": @"switch", @"label": localize(@"preference.title.widget_show_temp", nil), @"key": @"general.widget_show_temp"}];
+        [widgetItems addObject:@{@"type": @"picker", @"label": localize(@"preference.title.widget_temp_unit", nil), @"key": @"general.widget_temp_unit", @"default": @"c", @"options": @[
+            @{@"key": @"c", @"name": localize(@"preference.title.widget_temp_unit.c", nil)},
+            @{@"key": @"f", @"name": localize(@"preference.title.widget_temp_unit.f", nil)},
+        ]}];
+        [widgetItems addObject:header(@"settings.group.widget_temp_hint")];
+    }
+    [widgetItems addObjectsFromArray:@[
+        @{@"type": @"switch", @"label": localize(@"preference.title.widget_show_batt", nil), @"key": @"general.widget_show_batt"},
+        @{@"type": @"switch", @"label": localize(@"preference.title.widget_show_thermal", nil), @"key": @"general.widget_show_thermal"},
+        @{@"type": @"switch", @"label": localize(@"preference.title.widget_show_clock", nil), @"key": @"general.widget_show_clock"},
+        @{@"type": @"switch", @"label": localize(@"preference.title.widget_show_lowpower", nil), @"key": @"general.widget_show_lowpower"},
+        header(@"settings.group.widget_network"),
+        @{@"type": @"switch", @"label": localize(@"preference.title.widget_show_ping", nil), @"key": @"general.widget_show_ping"},
+        @{@"type": @"text", @"label": localize(@"preference.title.widget_ping_target", nil), @"key": @"general.widget_ping_target", @"placeholder": @"1.1.1.1:443"},
+        @{@"type": @"switch", @"label": localize(@"preference.title.widget_show_network", nil), @"key": @"general.widget_show_network"},
+    ]];
+
     _sections = @[
         @{@"title": localize(@"General", nil), @"items": @[
             @{@"type": @"picker", @"label": localize(@"preference.title.language", nil), @"key": @"launcher.language", @"options": [self languageOptions], @"default": @"auto"},
@@ -136,6 +245,10 @@ static BOOL isPercentPrefKey(NSString *key) {
                 @{@"key": @"Dark", @"name": localize(@"theme.dark", nil)},
                 @{@"key": @"Light", @"name": localize(@"theme.light", nil)},
             ], @"default": @"System"},
+            @{@"type": @"picker", @"label": localize(@"preference.title.launcher_logo", nil), @"key": @"launcher.logo_style", @"options": @[
+                @{@"key": LauncherLogoStyleMinimal, @"name": localize(@"logo.minimal", nil)},
+                @{@"key": LauncherLogoStyleClassic, @"name": localize(@"logo.classic", nil)},
+            ], @"default": LauncherLogoStyleMinimal, @"preview": @YES},
             @{@"type": @"switch", @"label": localize(@"preference.title.auto_hide_launching", nil), @"key": @"general.auto_hide_launching"},
             @{@"type": @"picker", @"label": localize(@"preference.title.screen_orientation", nil), @"key": @"general.orientation_lock", @"options": @[
                 @{@"key": @"off", @"name": localize(@"orientation.off", nil)},
@@ -147,6 +260,8 @@ static BOOL isPercentPrefKey(NSString *key) {
             @{@"type": @"navigate", @"label": localize(@"settings.launcher_update", nil), @"vc": @"LauncherUpdateViewController"},
             @{@"type": @"navigate", @"label": localize(@"settings.runtime_download", nil), @"vc": @"RuntimeDownloadViewController"},
             @{@"type": @"navigate", @"label": localize(@"settings.storage", nil), @"vc": @"StorageManagerViewController"},
+            @{@"type": @"navigate", @"label": localize(@"guide.title", nil), @"vc": @"WitchGuideViewController"},
+            @{@"type": @"navigate", @"label": localize(@"legal.title", nil), @"vc": @"WitchLegalViewController"},
             @{@"type": @"navigate", @"label": localize(@"Backup & Restore", nil), @"vc": @"BackupSettingsViewController"},
             @{@"type": @"navigate", @"label": localize(@"Plugins", nil), @"vc": @"PluginsViewController"},
             @{@"type": @"navigate", @"label": localize(@"perf.title", nil), @"vc": @"PerfSettingsViewController"},
@@ -161,6 +276,10 @@ static BOOL isPercentPrefKey(NSString *key) {
         @{@"title": localize(@"Game", nil), @"items": @[
             header(@"settings.group.display"),
             @{@"type": @"picker", @"label": localize(@"preference.title.renderer", nil), @"key": @"video.renderer", @"options": rendererOptions, @"default": @"auto"},
+            @{@"type": @"picker", @"label": localize(@"preference.title.angle_backend", nil), @"key": @"video.angle_backend", @"options": @[
+                @{@"key": @"metal", @"name": localize(@"preference.title.angle_backend.metal", nil)},
+                @{@"key": @"vulkan", @"name": localize(@"preference.title.angle_backend.vulkan", nil)},
+            ], @"default": @"metal"},
             @{@"type": @"picker", @"label": localize(@"preference.title.graphics_backend_forcing", nil), @"key": @"video.graphics_backend_forcing", @"options": @[
                 @{@"key": @"auto", @"name": localize(@"preference.gbf.auto", nil)},
                 @{@"key": @"vulkan", @"name": localize(@"preference.gbf.vulkan", nil)},
@@ -185,8 +304,13 @@ static BOOL isPercentPrefKey(NSString *key) {
             @{@"type": @"navigate", @"label": localize(@"jit.title", nil), @"vc": @"WitchJITSettingsViewController"},
             header(@"settings.group.java"),
             @{@"type": @"picker", @"label": localize(@"preference.title.lwjgl_version", nil), @"key": @"java.lwjgl_version", @"options": lwjglItems, @"default": @"(auto)"},
-            @{@"type": @"slider", @"label": localize(@"preference.title.allocated_memory", nil), @"key": @"java.allocated_memory", @"min": @256, @"max": @((NSProcessInfo.processInfo.physicalMemory / 1048576) * 0.85), @"suffix": @"MB"},
+            @{@"type": @"slider", @"label": localize(@"preference.title.heap_memory", nil), @"key": @"java.heap_memory", @"min": @384, @"max": @(WitchMaxHeapMBForNative(WitchDefaultNativeMemoryMB())), @"suffix": @"MB"},
+            @{@"type": @"slider", @"label": localize(@"preference.title.native_memory", nil), @"key": @"java.native_memory", @"min": @704, @"max": @(MAX((NSInteger)704, (NSInteger)((NSProcessInfo.processInfo.physicalMemory / 1048576) * 0.35))), @"suffix": @"MB"},
+            @{@"type": @"slider", @"label": localize(@"preference.title.total_memory", nil), @"key": @"java.allocated_memory", @"min": @1088, @"max": @((NSInteger)((NSProcessInfo.processInfo.physicalMemory / 1048576) * 0.90)), @"suffix": @"MB", @"readonly": @YES},
             @{@"type": @"switch", @"label": localize(@"preference.title.auto_ram", nil), @"key": @"java.auto_ram"},
+            @{@"type": @"switch", @"label": localize(@"preference.title.ram_never_warn", nil), @"key": @"warnings.ram_never_warn"},
+            @{@"type": @"switch", @"label": localize(@"preference.title.code_cache_auto", nil), @"key": @"java.code_cache_auto"},
+            @{@"type": @"slider", @"label": localize(@"preference.title.code_cache", nil), @"key": @"java.code_cache_size", @"min": @32, @"max": @512, @"suffix": @"MB"},
             @{@"type": @"text", @"label": localize(@"preference.title.java_args", nil), @"key": @"java.java_args", @"placeholder": @"-Xmx2G -Xms512M"},
             @{@"type": @"text", @"label": localize(@"preference.title.env_variables", nil), @"key": @"java.env_variables", @"placeholder": @"VAR=value"},
             header(@"settings.group.game_opts"),
@@ -207,6 +331,14 @@ static BOOL isPercentPrefKey(NSString *key) {
             @{@"type": @"switch", @"label": localize(@"preference.title.gesture_hold", nil), @"key": @"control.gesture_hold"},
             @{@"type": @"switch", @"label": localize(@"preference.title.doubletap_offhand", nil), @"key": @"control.doubletap_offhand"},
             @{@"type": @"slider", @"label": localize(@"preference.title.press_duration", nil), @"key": @"control.press_duration", @"min": @100, @"max": @1000, @"suffix": @"ms"},
+            @{@"type": @"switch", @"label": localize(@"preference.title.show_taps", nil), @"key": @"control.show_taps"},
+            @{@"type": @"picker", @"label": localize(@"preference.title.show_taps_style", nil), @"key": @"control.show_taps_style", @"default": @"dot", @"options": @[
+                @{@"key": @"dot", @"name": localize(@"preference.show_taps_style.dot", nil)},
+                @{@"key": @"ring", @"name": localize(@"preference.show_taps_style.ring", nil)},
+                @{@"key": @"crosshair", @"name": localize(@"preference.show_taps_style.crosshair", nil)},
+                @{@"key": @"ripple", @"name": localize(@"preference.show_taps_style.ripple", nil)},
+                @{@"key": @"glow", @"name": localize(@"preference.show_taps_style.glow", nil)},
+            ]},
             @{@"type": @"switch", @"label": localize(@"preference.title.recording_hide", nil), @"key": @"control.recording_hide"},
             @{@"type": @"switch", @"label": localize(@"preference.title.disable_haptics", nil), @"key": @"control.disable_haptics"},
             header(@"settings.group.keyboard"),
@@ -216,6 +348,8 @@ static BOOL isPercentPrefKey(NSString *key) {
                 @{@"key": @"vi", @"name": localize(@"preference.keyboard_input_mode.vi", nil)},
                 @{@"key": @"en", @"name": localize(@"preference.keyboard_input_mode.en", nil)},
             ], @"default": @"auto"},
+            @{@"type": @"switch", @"label": localize(@"preference.title.two_finger_keyboard", nil), @"key": @"control.two_finger_keyboard"},
+            @{@"type": @"switch", @"label": localize(@"preference.title.floating_keyboard", nil), @"key": @"control.floating_keyboard"},
             header(@"settings.group.gyro"),
             @{@"type": @"switch", @"label": localize(@"preference.title.gyroscope_enable", nil), @"key": @"control.gyroscope_enable"},
             @{@"type": @"switch", @"label": localize(@"preference.title.gyroscope_invert_x_axis", nil), @"key": @"control.gyroscope_invert_x_axis"},
@@ -229,33 +363,7 @@ static BOOL isPercentPrefKey(NSString *key) {
             @{@"type": @"navigate", @"label": localize(@"Cursor Settings", nil), @"vc": @"CursorSettingsViewController"},
             @{@"type": @"navigate", @"label": localize(@"Edit Controls Layout", nil), @"vc": @"CustomControlsViewController"},
         ]},
-        @{@"title": localize(@"Widget", nil), @"items": @[
-            @{@"type": @"switch", @"label": localize(@"preference.title.widget_menu", nil), @"key": @"general.widget_menu"},
-            @{@"type": @"switch", @"label": localize(@"preference.title.widget_show_fps", nil), @"key": @"general.widget_show_fps"},
-            @{@"type": @"switch", @"label": localize(@"preference.title.widget_show_cpu", nil), @"key": @"general.widget_show_cpu"},
-            @{@"type": @"switch", @"label": localize(@"preference.title.widget_show_gpu", nil), @"key": @"general.widget_show_gpu"},
-            @{@"type": @"picker", @"label": localize(@"preference.title.widget_cpu_style", nil), @"key": @"general.widget_cpu_style", @"default": @"percent", @"options": @[
-                @{@"key": @"bars", @"name": localize(@"preference.title.widget_cpu_style.bars", nil)},
-                @{@"key": @"percent", @"name": localize(@"preference.title.widget_cpu_style.percent", nil)},
-                @{@"key": @"ring", @"name": localize(@"preference.title.widget_cpu_style.ring", nil)},
-            ]},
-            @{@"type": @"picker", @"label": localize(@"preference.title.widget_ram_style", nil), @"key": @"general.widget_ram_style", @"default": @"none", @"options": @[
-                @{@"key": @"none", @"name": localize(@"preference.title.widget_ram_style.none", nil)},
-                @{@"key": @"text", @"name": @"RAM (1)"},
-                @{@"key": @"bar", @"name": @"RAM (2)"},
-            ]},
-            @{@"type": @"slider", @"label": localize(@"preference.title.widget_size", nil), @"key": @"general.widget_scale", @"min": @50, @"max": @200, @"suffix": @"%"},
-            @{@"type": @"switch", @"label": localize(@"preference.title.widget_show_temp", nil), @"key": @"general.widget_show_temp"},
-            @{@"type": @"picker", @"label": localize(@"preference.title.widget_temp_unit", nil), @"key": @"general.widget_temp_unit", @"default": @"c", @"options": @[
-                @{@"key": @"c", @"name": localize(@"preference.title.widget_temp_unit.c", nil)},
-                @{@"key": @"f", @"name": localize(@"preference.title.widget_temp_unit.f", nil)},
-            ]},
-            @{@"type": @"switch", @"label": localize(@"preference.title.widget_show_batt", nil), @"key": @"general.widget_show_batt"},
-            @{@"type": @"switch", @"label": localize(@"preference.title.widget_show_fgfps", nil), @"key": @"general.widget_show_fgfps"},
-            @{@"type": @"switch", @"label": localize(@"preference.title.widget_show_clock", nil), @"key": @"general.widget_show_clock"},
-            @{@"type": @"switch", @"label": localize(@"preference.title.widget_show_lowpower", nil), @"key": @"general.widget_show_lowpower"},
-            @{@"type": @"slider", @"label": localize(@"preference.title.widget_bg_opacity", nil), @"key": @"general.widget_bg_opacity", @"min": @0, @"max": @80, @"suffix": @"%"},
-        ]},
+        @{@"title": localize(@"Widget", nil), @"items": widgetItems},
         @{@"title": localize(@"Graphics", nil), @"items": @[
             header(@"settings.group.graphics_hint"),
             header(@"settings.group.moltenvk"),
@@ -346,6 +454,30 @@ static BOOL isPercentPrefKey(NSString *key) {
             @{@"type": @"slider", @"label": localize(@"preference.title.tglmt_frames_in_flight", nil), @"key": @"tglmt.frames_in_flight", @"min": @1, @"max": @8, @"suffix": @""},
             @{@"type": @"slider", @"label": localize(@"preference.title.tglmt_buf_pool_slots", nil), @"key": @"tglmt.buf_pool_slots", @"min": @1, @"max": @8, @"suffix": @""},
             @{@"type": @"slider", @"label": localize(@"preference.title.tglmt_pool_mb", nil), @"key": @"tglmt.pool_mb", @"min": @32, @"max": @512, @"suffix": @"MB"},
+            header(@"settings.group.gl4metal"),
+            @{@"type": @"switch", @"label": localize(@"preference.title.gl4metal_classic_metal", nil), @"key": @"gl4metal.disable_metal4"},
+            @{@"type": @"switch", @"label": localize(@"preference.title.gl4metal_diagnostics", nil), @"key": @"gl4metal.diagnostics"},
+            @{@"type": @"switch", @"label": localize(@"preference.title.gl4metal_dump_shaders", nil), @"key": @"gl4metal.dump_shaders"},
+            @{@"type": @"switch", @"label": localize(@"preference.title.gl4metal_trace_metal4", nil), @"key": @"gl4metal.trace_metal4"},
+            @{@"type": @"switch", @"label": localize(@"preference.title.gl4metal_trace_memory", nil), @"key": @"gl4metal.trace_memory"},
+            @{@"type": @"switch", @"label": localize(@"preference.title.gl4metal_trace_buffer_uploads", nil), @"key": @"gl4metal.trace_buffer_uploads"},
+            @{@"type": @"switch", @"label": localize(@"preference.title.gl4metal_trace_render_passes", nil), @"key": @"gl4metal.trace_render_passes"},
+            @{@"type": @"switch", @"label": localize(@"preference.title.gl4metal_trace_render_pass_details", nil), @"key": @"gl4metal.trace_render_pass_details"},
+            @{@"type": @"switch", @"label": localize(@"preference.title.gl4metal_trace_render_pass_transitions", nil), @"key": @"gl4metal.trace_render_pass_transitions"},
+            @{@"type": @"switch", @"label": localize(@"preference.title.gl4metal_trace_draw_buffers", nil), @"key": @"gl4metal.trace_draw_buffers"},
+            @{@"type": @"switch", @"label": localize(@"preference.title.gl4metal_trace_draw_labels", nil), @"key": @"gl4metal.trace_draw_labels"},
+            @{@"type": @"switch", @"label": localize(@"preference.title.gl4metal_trace_texture_copies", nil), @"key": @"gl4metal.trace_texture_copies"},
+            @{@"type": @"switch", @"label": localize(@"preference.title.gl4metal_trace_texture_swizzle", nil), @"key": @"gl4metal.trace_texture_swizzle"},
+            @{@"type": @"switch", @"label": localize(@"preference.title.gl4metal_trace_fbo_map", nil), @"key": @"gl4metal.trace_fbo_map"},
+            @{@"type": @"switch", @"label": localize(@"preference.title.gl4metal_validate_vertex_fetch", nil), @"key": @"gl4metal.validate_vertex_fetch"},
+            @{@"type": @"switch", @"label": localize(@"preference.title.gl4metal_trace_vertex_bindings", nil), @"key": @"gl4metal.trace_vertex_bindings"},
+            @{@"type": @"switch", @"label": localize(@"preference.title.gl4metal_trace_vertex_fetch", nil), @"key": @"gl4metal.trace_vertex_fetch"},
+            @{@"type": @"switch", @"label": localize(@"preference.title.gl4metal_trace_vertex_samplers", nil), @"key": @"gl4metal.trace_vertex_samplers"},
+            @{@"type": @"switch", @"label": localize(@"preference.title.gl4metal_trace_fragment_samplers", nil), @"key": @"gl4metal.trace_fragment_samplers"},
+        ]},
+        @{@"title": @"SimpleFPE", @"items": @[
+            @{@"type": @"switch", @"label": @"SimpleFPEWrapper (fixed-function GL)", @"key": @"simplefpe.enabled"},
+            header(@"Global default; each profile can override it. Works with MobileGL, MobileGlues, ANGLE/TinyANGLE, LTW, and Mesa EGL. Requires iOS 16.3 or newer."),
         ]},
         @{@"title": localize(@"Network", nil), @"items": @[
             header(@"settings.group.witch"),
@@ -392,12 +524,14 @@ static BOOL isPercentPrefKey(NSString *key) {
             @{@"type": @"switch", @"label": localize(@"appearance.launch_splash", nil), @"key": @"appearance.launch_splash"},
             @{@"type": @"splash", @"label": localize(@"appearance.splash_background", nil)},
             @{@"type": @"slider", @"label": localize(@"appearance.splash_blur", nil), @"key": @"appearance.splash_blur", @"min": @0, @"max": @100, @"suffix": @"%"},
+            @{@"type": @"switch", @"label": localize(@"appearance.auto_scroll_text", nil), @"key": @"general.marquee_enabled"},
             @{@"type": @"switch", @"label": localize(@"preference.title.log_auto_scroll", nil), @"key": @"general.log_auto_scroll"},
             @{@"type": @"slider", @"label": localize(@"preference.title.log_scroll_speed", nil), @"key": @"general.log_scroll_speed", @"min": @25, @"max": @300, @"suffix": @"%"},
             @{@"type": @"font", @"label": localize(@"appearance.launcher_font", nil)},
             @{@"type": @"slider", @"label": localize(@"appearance.ui_scale", nil), @"key": @"amethyst_ui_scale", @"min": @50, @"max": @150, @"suffix": @"%"},
             @{@"type": @"label", @"label": localize(@"appearance.ui_scale_hint", nil)},
             @{@"type": @"slider", @"label": localize(@"appearance.ui_opacity", nil), @"key": @"amethyst_ui_opacity", @"min": @0, @"max": @100, @"suffix": @"%"},
+            @{@"type": @"slider", @"label": localize(@"appearance.card_opacity", nil), @"key": @"amethyst_card_opacity", @"min": @0, @"max": @100, @"suffix": @"%"},
             @{@"type": @"slider", @"label": localize(@"appearance.background_blur", nil), @"key": @"amethyst_bg_blur", @"min": @0, @"max": @20, @"suffix": @""},
             @{@"type": @"slider", @"label": localize(@"appearance.ui_panels_blur", nil), @"key": @"amethyst_settings_blur", @"min": @0, @"max": @100, @"suffix": @"%"},
             @{@"type": @"slider", @"label": localize(@"appearance.top_bar_blur", nil), @"key": @"amethyst_topbar_blur", @"min": @0, @"max": @100, @"suffix": @"%"},
@@ -431,7 +565,7 @@ static BOOL isPercentPrefKey(NSString *key) {
             header(@"settings.group.dev_server"),
             @{@"type": @"switch", @"label": localize(@"preference.title.debug_server_enabled", nil), @"key": @"debug.debug_server_enabled"},
             @{@"type": @"text", @"label": localize(@"preference.title.debug_server_port", nil), @"key": @"debug.debug_server_port", @"placeholder": @"9090"},
-            @{@"type": @"text", @"label": localize(@"preference.title.debug_server_token", nil), @"key": @"debug.debug_server_token", @"placeholder": @""},
+            @{@"type": @"debug_token", @"label": localize(@"preference.title.debug_server_token", nil), @"key": @"debug.debug_server_token"},
             @{@"type": @"switch", @"label": localize(@"preference.title.debug_server_localhost_only", nil), @"key": @"debug.debug_server_localhost_only"},
         ]},
         @{@"title": localize(@"credits.title", nil), @"items": [self creditsItems]},
@@ -446,8 +580,11 @@ static BOOL isPercentPrefKey(NSString *key) {
         }
     }
     NSMutableArray *appearanceItems = [_sections[appearanceIndex][@"items"] mutableCopy];
-    if (@available(iOS 26.0, *)) {
-        [appearanceItems insertObject:@{@"type": @"switch", @"label": @"Liquid Glass", @"key": @"general.liquid_glass"} atIndex:0];
+    if ([UIView lg_isAvailable]) {
+        [appearanceItems insertObject:@{@"type": @"switch", @"label": @"Liquid Glass (UI)", @"key": @"general.liquid_glass"} atIndex:0];
+        [appearanceItems insertObject:@{@"type": @"switch", @"label": @"Liquid Glass (Buttons)", @"key": @"general.liquid_glass_buttons"} atIndex:1];
+        [appearanceItems insertObject:@{@"type": @"switch", @"label": localize(@"appearance.liquid_glass_use_cpu", nil), @"key": @"general.liquid_glass_use_cpu"} atIndex:2];
+        [appearanceItems insertObject:@{@"type": @"label", @"label": localize(@"appearance.liquid_glass_use_cpu_note", nil)} atIndex:3];
     }
     NSMutableDictionary *appearanceSection = [_sections[appearanceIndex] mutableCopy];
     appearanceSection[@"items"] = appearanceItems;
@@ -1063,6 +1200,40 @@ static BOOL isPercentPrefKey(NSString *key) {
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    if (tableView == _searchResultsTable) return nil;
+    NSArray *items = _sections[tableView.tag][@"items"];
+    BOOL hasRAMSettings = NO;
+    for (NSDictionary *item in items) {
+        if ([item[@"key"] isEqualToString:@"java.heap_memory"]) {
+            hasRAMSettings = YES;
+            break;
+        }
+    }
+    if (hasRAMSettings) {
+        WitchRamPlan plan = WitchResolveRamPlan();
+        NSString *donation = localize(plan.needsDonation ? @"preference.ram.on" : @"preference.ram.off", nil);
+        NSMutableString *footer = [NSMutableString stringWithFormat:
+            localize(@"preference.ram.status", nil),
+            (long)plan.heapMB, (long)plan.nativeMB, (long)plan.totalMB,
+            donation, (long)plan.safeHeapMB];
+        if (plan.totalWarns) {
+            [footer appendFormat:@"\n%@", localize(@"preference.ram.warning", nil)];
+        }
+        if (WitchRamDonorIsRunningInLiveContainer()) {
+            if (!WitchRamDonorIsAvailable()) {
+                [footer appendFormat:@"\n%@", localize(@"preference.ram.helper_missing", nil)];
+            } else if (!WitchRamDonorLiveContainerHelperSupportKnown()) {
+                [footer appendFormat:@"\n%@", localize(@"preference.ram.livecontainer", nil)];
+            } else if (WitchRamDonorLiveContainerHelperSupportEnabled()) {
+                [footer appendFormat:@"\n%@", localize(@"preference.ram.livecontainer_ready", nil)];
+            } else {
+                [footer appendFormat:@"\n%@", localize(@"preference.ram.livecontainer_disabled", nil)];
+            }
+        } else if (!WitchRamDonorIsAvailable()) {
+            [footer appendFormat:@"\n%@", localize(@"preference.ram.helper_missing", nil)];
+        }
+        return footer;
+    }
     if (tableView.tag == (NSInteger)(_sections.count - 1)) {
         return localize(@"Colors apply to the current theme (Light/Dark). Switch theme to customize each separately.", nil);
     }
@@ -1128,7 +1299,7 @@ static BOOL isPercentPrefKey(NSString *key) {
             cell.textLabel.font = [UIFont systemFontOfSize:15];
             cell.backgroundColor = ThemeManager.shared.cardBackgroundColor;
             cell.textLabel.textColor = ThemeManager.shared.primaryTextColor;
-            UISwitch *sw = [[UISwitch alloc] init];
+            UISwitch *sw = [[AmethystSwitch alloc] init];
             sw.onTintColor = ThemeManager.shared.accentColor;
             [sw addTarget:self action:@selector(switchChanged:) forControlEvents:UIControlEventValueChanged];
             cell.accessoryView = sw;
@@ -1154,7 +1325,7 @@ static BOOL isPercentPrefKey(NSString *key) {
             valLabel.textAlignment = NSTextAlignmentRight;
             [cell.contentView addSubview:valLabel];
 
-            UISlider *slider = [[UISlider alloc] init];
+            UISlider *slider = [[AmethystSlider alloc] init];
             slider.translatesAutoresizingMaskIntoConstraints = NO;
             slider.tag = kSliderTag;
             slider.minimumValue = [item[@"min"] floatValue];
@@ -1270,6 +1441,14 @@ static BOOL isPercentPrefKey(NSString *key) {
             cell.textLabel.textColor = ThemeManager.shared.primaryTextColor;
             cell.detailTextLabel.textColor = ThemeManager.shared.secondaryTextColor;
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        } else if ([type isEqualToString:@"debug_token"]) {
+            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:cellId];
+            cell.textLabel.font = [UIFont systemFontOfSize:15];
+            cell.detailTextLabel.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightRegular];
+            cell.backgroundColor = ThemeManager.shared.cardBackgroundColor;
+            cell.textLabel.textColor = ThemeManager.shared.primaryTextColor;
+            cell.detailTextLabel.textColor = ThemeManager.shared.secondaryTextColor;
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         } else if ([type isEqualToString:@"author"]) {
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:cellId];
             cell.textLabel.font = [UIFont systemFontOfSize:15];
@@ -1296,14 +1475,20 @@ static BOOL isPercentPrefKey(NSString *key) {
 
     cell.textLabel.text = nil;
     cell.detailTextLabel.text = nil;
-    if ([type isEqualToString:@"switch"] || [type isEqualToString:@"picker"] || [type isEqualToString:@"navigate"] || [type isEqualToString:@"color"] || [type isEqualToString:@"image"] || [type isEqualToString:@"splash"] || [type isEqualToString:@"export"] || [type isEqualToString:@"import"] || [type isEqualToString:@"credit"] || [type isEqualToString:@"author"] || [type isEqualToString:@"link"] || [type isEqualToString:@"label"] || [type isEqualToString:@"font"]) {
+    if ([type isEqualToString:@"switch"] || [type isEqualToString:@"picker"] || [type isEqualToString:@"navigate"] || [type isEqualToString:@"color"] || [type isEqualToString:@"image"] || [type isEqualToString:@"splash"] || [type isEqualToString:@"export"] || [type isEqualToString:@"import"] || [type isEqualToString:@"credit"] || [type isEqualToString:@"author"] || [type isEqualToString:@"link"] || [type isEqualToString:@"label"] || [type isEqualToString:@"font"] || [type isEqualToString:@"debug_token"]) {
         cell.textLabel.text = item[@"label"];
     }
 
     if ([type isEqualToString:@"credit"] || [type isEqualToString:@"author"]) {
         cell.detailTextLabel.text = item[@"detail"];
+    } else if ([type isEqualToString:@"debug_token"]) {
+        cell.detailTextLabel.text = [self maskedDebugServerToken];
+        cell.accessoryView = nil;
     } else if ([type isEqualToString:@"picker"]) {
         id value = getPrefObject(item[@"key"]) ?: item[@"default"];
+        if ([item[@"key"] isEqualToString:@"launcher.logo_style"]) {
+            value = [LauncherLogoManager normalizedStyle:value];
+        }
         NSString *display = [value isKindOfClass:[NSString class]] ? value : [value description];
         NSArray *options = item[@"options"];
         if ([options.firstObject isKindOfClass:[NSDictionary class]]) {
@@ -1316,6 +1501,27 @@ static BOOL isPercentPrefKey(NSString *key) {
         }
         cell.detailTextLabel.text = display;
         cell.accessoryView = nil;
+        if ([item[@"preview"] boolValue]) {
+            UIImageView *preview = [[UIImageView alloc] initWithFrame:CGRectMake(0, 0, 44, 44)];
+            preview.image = [LauncherLogoManager imageForStyle:value];
+            preview.contentMode = UIViewContentModeScaleAspectFit;
+            preview.layer.cornerRadius = 10;
+            preview.layer.masksToBounds = YES;
+            preview.layer.borderWidth = 1;
+            preview.layer.borderColor = ThemeManager.shared.separatorColor.CGColor;
+            cell.accessoryView = preview;
+        }
+        // Dependent pickers stay visible but disabled until their parent
+        // switch is on (e.g. the temperature unit without a temperature).
+        cell.userInteractionEnabled = YES;
+        cell.textLabel.textColor = ThemeManager.shared.primaryTextColor;
+        cell.detailTextLabel.textColor = ThemeManager.shared.accentColor;
+        NSString *requires = item[@"requires"];
+        if ([requires isKindOfClass:[NSString class]] && !getPrefBool(requires)) {
+            cell.userInteractionEnabled = NO;
+            cell.textLabel.textColor = ThemeManager.shared.secondaryTextColor;
+            cell.detailTextLabel.textColor = ThemeManager.shared.secondaryTextColor;
+        }
     } else if ([type isEqualToString:@"splash"]) {
         cell.detailTextLabel.text = [self splashMediaStatus];
         cell.accessoryView = nil;
@@ -1337,15 +1543,30 @@ static BOOL isPercentPrefKey(NSString *key) {
         UISlider *sl = (UISlider *)[cell.contentView viewWithTag:kSliderTag];
         label.text = item[@"label"];
         float val;
-        BOOL disabled = NO;
-        if ([item[@"key"] isEqualToString:@"java.allocated_memory"] && getPrefBool(@"java.auto_ram")) {
-            CGFloat autoRatio = getEntitlementValue(@"com.apple.private.memorystatus") ? 0.4 : 0.25;
-            val = roundf((NSProcessInfo.processInfo.physicalMemory / 1048576) * autoRatio);
+        BOOL disabled = [item[@"readonly"] boolValue];
+        NSString *sliderKey = item[@"key"];
+        if ([sliderKey isEqualToString:@"java.heap_memory"] ||
+            [sliderKey isEqualToString:@"java.native_memory"] ||
+            [sliderKey isEqualToString:@"java.allocated_memory"]) {
+            WitchRamPlan ramPlan = WitchResolveRamPlan();
+            if ([sliderKey isEqualToString:@"java.heap_memory"]) {
+                val = ramPlan.heapMB;
+                disabled = ramPlan.autoHeap;
+            } else if ([sliderKey isEqualToString:@"java.native_memory"]) {
+                val = ramPlan.nativeMB;
+            } else {
+                val = ramPlan.totalMB;
+                disabled = YES;
+            }
+        } else if ([sliderKey isEqualToString:@"java.code_cache_size"] && getPrefBool(@"java.code_cache_auto")) {
+            val = 128;
             disabled = YES;
-        } else if ([item[@"key"] isEqualToString:@"amethyst_bg_blur"]) {
+        } else if ([sliderKey isEqualToString:@"amethyst_bg_blur"]) {
             val = ThemeManager.shared.backgroundBlurIntensity;
         } else if ([item[@"key"] isEqualToString:@"amethyst_ui_opacity"]) {
             val = ThemeManager.shared.uiOpacity * 100.0;
+        } else if ([item[@"key"] isEqualToString:@"amethyst_card_opacity"]) {
+            val = ThemeManager.shared.cardOpacity * 100.0;
         } else if ([item[@"key"] isEqualToString:@"amethyst_ui_scale"]) {
             val = ThemeManager.shared.uiScale * 100.0;
         } else if ([item[@"key"] hasPrefix:@"amethyst_"] && [item[@"key"] hasSuffix:@"_blur"]) {
@@ -1362,11 +1583,6 @@ static BOOL isPercentPrefKey(NSString *key) {
             val = [[NSUserDefaults standardUserDefaults] floatForKey:item[@"key"]];
         } else {
             val = getPrefFloat(item[@"key"]);
-            if ([item[@"key"] isEqualToString:@"java.allocated_memory"] && val < [item[@"min"] floatValue]) {
-                CGFloat autoRatio = getEntitlementValue(@"com.apple.private.memorystatus") ? 0.4 : 0.25;
-                val = roundf((NSProcessInfo.processInfo.physicalMemory / 1048576) * autoRatio);
-                setPrefFloat(@"java.allocated_memory", val);
-            }
             // The FidelityFX sliders are shown in percent but the preference
             // holds a factor (0.25..1.0 etc.). Without the conversion the
             // slider wrote e.g. 70 into the preference, the launcher clamped
@@ -1376,9 +1592,13 @@ static BOOL isPercentPrefKey(NSString *key) {
             }
         }
         if (val == 0 && [item[@"key"] isEqualToString:@"control.camera_sensitivity"]) val = 100;
-        if (val == 0 && ![item[@"key"] isEqualToString:@"amethyst_bg_blur"] && ![item[@"key"] isEqualToString:@"amethyst_ui_opacity"] && !([item[@"key"] hasPrefix:@"amethyst_"] && [item[@"key"] hasSuffix:@"_blur"]) && ![item[@"key"] isEqualToString:@"general.widget_bg_opacity"] && ![item[@"key"] isEqualToString:@"amethyst_ui_border_radius"] && ![item[@"key"] isEqualToString:@"amethyst_shell_gap"] && ![item[@"key"] isEqualToString:@"amethyst_shell_inner_gap"] && ![item[@"key"] isEqualToString:@"amethyst_ui_border_width"] && ![item[@"key"] isEqualToString:@"amethyst_ui_border_enabled"] && ![item[@"key"] isEqualToString:@"appearance.splash_blur"] && !isPercentPrefKey(item[@"key"]) && !disabled) val = [item[@"min"] floatValue] + ([item[@"max"] floatValue] - [item[@"min"] floatValue]) / 2;
+        if (val == 0 && ![item[@"key"] isEqualToString:@"amethyst_bg_blur"] && ![item[@"key"] isEqualToString:@"amethyst_ui_opacity"] && ![item[@"key"] isEqualToString:@"amethyst_card_opacity"] && !([item[@"key"] hasPrefix:@"amethyst_"] && [item[@"key"] hasSuffix:@"_blur"]) && ![item[@"key"] isEqualToString:@"general.widget_bg_opacity"] && ![item[@"key"] isEqualToString:@"amethyst_ui_border_radius"] && ![item[@"key"] isEqualToString:@"amethyst_shell_gap"] && ![item[@"key"] isEqualToString:@"amethyst_shell_inner_gap"] && ![item[@"key"] isEqualToString:@"amethyst_ui_border_width"] && ![item[@"key"] isEqualToString:@"amethyst_ui_border_enabled"] && ![item[@"key"] isEqualToString:@"appearance.splash_blur"] && !isPercentPrefKey(item[@"key"]) && !disabled) val = [item[@"min"] floatValue] + ([item[@"max"] floatValue] - [item[@"min"] floatValue]) / 2;
         sl.minimumValue = [item[@"min"] floatValue];
         sl.maximumValue = [item[@"max"] floatValue];
+        if ([sliderKey isEqualToString:@"java.heap_memory"]) {
+            WitchRamPlan ramPlan = WitchResolveRamPlan();
+            sl.maximumValue = MAX(sl.minimumValue, (float)WitchMaxHeapMBForNative(ramPlan.nativeMB));
+        }
         sl.value = val;
         sl.enabled = !disabled;
         sl.thumbTintColor = disabled ? ThemeManager.shared.separatorColor : ThemeManager.shared.accentColor;
@@ -1464,6 +1684,8 @@ static BOOL isPercentPrefKey(NSString *key) {
             }
         } else if ([type isEqualToString:@"credit"]) {
             [self showCreditForItem:item];
+        } else if ([type isEqualToString:@"debug_token"]) {
+            [self showDebugServerToken];
         } else if ([type isEqualToString:@"navigate"]) {
             [self navigateToVC:item[@"vc"] title:item[@"label"]];
         } else if ([type isEqualToString:@"switch"]) {
@@ -1488,6 +1710,8 @@ static BOOL isPercentPrefKey(NSString *key) {
         }
     } else if ([type isEqualToString:@"credit"]) {
         [self showCreditForItem:item];
+    } else if ([type isEqualToString:@"debug_token"]) {
+        [self showDebugServerToken];
     } else if ([type isEqualToString:@"navigate"]) {
         [self navigateToVC:item[@"vc"] title:item[@"label"]];
     } else if ([type isEqualToString:@"color"]) {
@@ -1510,6 +1734,59 @@ static BOOL isPercentPrefKey(NSString *key) {
 }
 
 #pragma mark - Actions
+
+- (NSString *)maskedDebugServerToken {
+    NSString *token = getPrefObject(@"debug.debug_server_token");
+    if (![token isKindOfClass:[NSString class]] || token.length < 8) {
+        return localize(@"debug_server.token_unset", nil);
+    }
+    return [NSString stringWithFormat:@"%@…%@", [token substringToIndex:4], [token substringFromIndex:token.length - 4]];
+}
+
+- (void)showDebugServerToken {
+    NSString *existing = getPrefObject(@"debug.debug_server_token");
+    NSString *token = [DebugServer ensureToken];
+    if (![existing isKindOfClass:[NSString class]] || existing.length < 8) [self reloadTables];
+    NSString *message = [NSString stringWithFormat:@"%@\n\n%@", token, localize(@"debug_server.token_warning", nil)];
+    __weak typeof(self) weakSelf = self;
+    [AppSheet showOptionsWithTitle:localize(@"preference.title.debug_server_token", nil)
+                           message:message
+                           options:@[
+        @{@"title": localize(@"debug_server.action_copy", nil), @"icon": @"doc.on.doc"},
+        @{@"title": localize(@"debug_server.action_regenerate", nil), @"icon": @"arrow.clockwise", @"destructive": @YES},
+        @{@"title": localize(@"Done", nil), @"icon": @"checkmark"},
+    ]
+                     selectedIndex:NSNotFound
+                         selection:^(NSInteger idx) {
+        if (idx == 0) {
+            [UIPasteboard generalPasteboard].string = token;
+            [HapticManager.shared play:HapticTypeLight];
+            showDialog(localize(@"Copied", nil), token);
+        } else if (idx == 1) {
+            [weakSelf confirmRegenerateDebugServerToken];
+        }
+    }];
+}
+
+- (void)confirmRegenerateDebugServerToken {
+    __weak typeof(self) weakSelf = self;
+    [AppSheet showConfirmWithTitle:localize(@"debug_server.regenerate_confirm_title", nil)
+                           message:localize(@"debug_server.regenerate_confirm_message", nil)
+                      confirmTitle:localize(@"debug_server.action_regenerate", nil)
+                       destructive:YES
+                         onConfirm:^{
+        [weakSelf regenerateDebugServerToken];
+    }];
+}
+
+- (void)regenerateDebugServerToken {
+    NSString *token = [DebugServer generateToken];
+    setPrefObject(@"debug.debug_server_token", token);
+    [DebugServer.shared updateToken:token];
+    [HapticManager.shared play:HapticTypeLight];
+    [self reloadTables];
+    showDialog(localize(@"preference.title.debug_server_token", nil), token);
+}
 
 - (void)showFontMenu {
     FontManager *fm = [FontManager shared];
@@ -1577,7 +1854,7 @@ static BOOL isPercentPrefKey(NSString *key) {
     NSString *key = item[@"key"];
     if (![key isKindOfClass:[NSString class]] || key.length == 0) return;
     // Settings that need side effects stay on their page.
-    if ([key isEqualToString:@"java.auto_ram"]) {
+    if ([key isEqualToString:@"java.auto_ram"] || [key isEqualToString:@"java.code_cache_auto"]) {
         [self jumpToSearchResult:self.searchResults[indexPath.row]];
         return;
     }
@@ -1596,6 +1873,16 @@ static BOOL isPercentPrefKey(NSString *key) {
         setPrefBool(key, nowOn);
         if ([key isEqualToString:@"general.liquid_glass"]) {
             [[NSNotificationCenter defaultCenter] postNotificationName:LiquidGlassDidChangeNotification object:nil];
+            [[NSNotificationCenter defaultCenter] postNotificationName:ThemeDidChangeNotification object:nil];
+        } else if ([key isEqualToString:@"general.liquid_glass_buttons"]) {
+            [[NSNotificationCenter defaultCenter] postNotificationName:AmethystButtonGlassDidChangeNotification object:nil];
+        } else if ([key isEqualToString:@"general.liquid_glass_use_cpu"]) {
+            [[NSNotificationCenter defaultCenter] postNotificationName:LiquidGlassDidChangeNotification object:nil];
+            [[NSNotificationCenter defaultCenter] postNotificationName:AmethystButtonGlassDidChangeNotification object:nil];
+        } else if ([key isEqualToString:@"general.marquee_enabled"]) {
+            [[NSNotificationCenter defaultCenter] postNotificationName:AmethystMarqueeSettingDidChangeNotification object:nil];
+        } else if ([key isEqualToString:@"control.floating_keyboard"]) {
+            [[NSNotificationCenter defaultCenter] postNotificationName:AmethystFloatingKeyboardSettingDidChangeNotification object:nil];
         }
     }
     [HapticManager.shared play:HapticTypeLight];
@@ -1647,21 +1934,44 @@ static BOOL isPercentPrefKey(NSString *key) {
         [[NSNotificationCenter defaultCenter] postNotificationName:ThemeDidChangeNotification object:nil];
         return;
     }
+    const BOOL isAutoRAM = [item[@"key"] isEqualToString:@"java.auto_ram"];
+    WitchRamPlan planBefore = isAutoRAM ? WitchResolveRamPlan() : (WitchRamPlan){0};
     setPrefBool(item[@"key"], sender.on);
     if ([item[@"key"] isEqualToString:@"amethyst_ui_border_enabled"]) {
         // UI border lives in NSUserDefaults (ThemeManager reads it from there).
         // The setter posts a targeted shell notification plus one coalesced
         // full broadcast; an extra direct post here caused a double relayout.
         ThemeManager.shared.uiBorderEnabled = sender.on;
-    } else if ([item[@"key"] isEqualToString:@"java.auto_ram"]) {
+    } else if (isAutoRAM) {
         if (!sender.on) {
-            CGFloat autoRatio = getEntitlementValue(@"com.apple.private.memorystatus") ? 0.4 : 0.25;
-            float autoVal = roundf((NSProcessInfo.processInfo.physicalMemory / 1048576) * autoRatio);
-            setPrefFloat(@"java.allocated_memory", autoVal);
+            // Turning Auto off keeps the heap Auto picked, so the manual
+            // sliders start from the value the user was already running.
+            setPrefInt(@"java.heap_memory", planBefore.heapMB);
+            setPrefInt(@"java.allocated_memory", planBefore.totalMB);
+        } else {
+            WitchRamPlan autoPlan = WitchResolveRamPlan();
+            WitchStoreRamPlan(autoPlan);
         }
+        [self reloadTables];
+    } else if ([item[@"key"] isEqualToString:@"java.code_cache_auto"]) {
+        // The code cache slider is locked while Auto keeps the old 128 MB
+        // pre-commit behavior.
         [self reloadTables];
     } else if ([item[@"key"] isEqualToString:@"general.liquid_glass"]) {
         [[NSNotificationCenter defaultCenter] postNotificationName:LiquidGlassDidChangeNotification object:nil];
+        [[NSNotificationCenter defaultCenter] postNotificationName:ThemeDidChangeNotification object:nil];
+    } else if ([item[@"key"] isEqualToString:@"general.liquid_glass_buttons"]) {
+        [[NSNotificationCenter defaultCenter] postNotificationName:AmethystButtonGlassDidChangeNotification object:nil];
+    } else if ([item[@"key"] isEqualToString:@"general.liquid_glass_use_cpu"]) {
+        [[NSNotificationCenter defaultCenter] postNotificationName:LiquidGlassDidChangeNotification object:nil];
+        [[NSNotificationCenter defaultCenter] postNotificationName:AmethystButtonGlassDidChangeNotification object:nil];
+    } else if ([item[@"key"] isEqualToString:@"general.marquee_enabled"]) {
+        [[NSNotificationCenter defaultCenter] postNotificationName:AmethystMarqueeSettingDidChangeNotification object:nil];
+    } else if ([item[@"key"] isEqualToString:@"control.floating_keyboard"]) {
+        [[NSNotificationCenter defaultCenter] postNotificationName:AmethystFloatingKeyboardSettingDidChangeNotification object:nil];
+    } else if ([item[@"key"] isEqualToString:@"general.widget_show_temp"]) {
+        // The temperature unit row is locked while temperature is off.
+        [self reloadTables];
     }
 }
 
@@ -1687,11 +1997,24 @@ static BOOL isPercentPrefKey(NSString *key) {
     NSIndexPath *ip = [table indexPathForCell:cell];
     if (!ip) return;
     NSDictionary *item = [self itemAtIndexPath:ip inTable:table];
+    NSString *key = item[@"key"];
     float val = roundf(sender.value);
-    if ([item[@"key"] isEqualToString:@"amethyst_bg_blur"]) {
+    if ([key isEqualToString:@"java.heap_memory"]) {
+        WitchRamPlan plan = WitchResolveRamPlan();
+        val = MIN(MAX(val, 384.0f), (float)WitchMaxHeapMBForNative(plan.nativeMB));
+        setPrefInt(key, (NSInteger)val);
+        sender.value = val;
+    } else if ([key isEqualToString:@"java.native_memory"]) {
+        const NSInteger maxNative = MAX((NSInteger)704, (NSInteger)((NSProcessInfo.processInfo.physicalMemory / 1048576) * 0.35));
+        val = MIN(MAX(val, 704.0f), (float)maxNative);
+        setPrefInt(key, (NSInteger)val);
+        sender.value = val;
+    } else if ([key isEqualToString:@"amethyst_bg_blur"]) {
         ThemeManager.shared.backgroundBlurIntensity = val;
     } else if ([item[@"key"] isEqualToString:@"amethyst_ui_opacity"]) {
         ThemeManager.shared.uiOpacity = val / 100.0;
+    } else if ([item[@"key"] isEqualToString:@"amethyst_card_opacity"]) {
+        ThemeManager.shared.cardOpacity = val / 100.0;
     } else if ([item[@"key"] isEqualToString:@"amethyst_ui_scale"]) {
         ThemeManager.shared.uiScale = val / 100.0;
     } else if ([item[@"key"] isEqualToString:@"amethyst_ui_border_radius"]) {
@@ -1752,10 +2075,21 @@ static BOOL isPercentPrefKey(NSString *key) {
     NSIndexPath *ip = [table indexPathForCell:cell];
     if (!ip) return;
     NSDictionary *item = [self itemAtIndexPath:ip inTable:table];
+    if ([item[@"key"] isEqualToString:@"java.heap_memory"] ||
+        [item[@"key"] isEqualToString:@"java.native_memory"]) {
+        WitchRamPlan plan = WitchResolveRamPlan();
+        WitchStoreRamPlan(plan);
+        [self reloadTables];
+        return;
+    }
     if ([item[@"key"] isEqualToString:@"amethyst_ui_scale"]) {
         // Scaling the window while the finger is still on this slider makes
         // the track move under the touch. Apply once the drag settles.
         [ThemeManager.shared applyUIScaleToAllWindows];
+    } else if ([item[@"key"] isEqualToString:@"amethyst_card_opacity"]) {
+        // Rebuild the visible cells so the settings table itself reflects the
+        // new card background opacity immediately.
+        [self reloadTables];
     }
 }
 
@@ -1791,12 +2125,17 @@ static BOOL isPercentPrefKey(NSString *key) {
 }
 
 - (void)showPickerForItem:(NSDictionary *)item fromTable:(UITableView *)table {
+    NSString *requires = item[@"requires"];
+    if ([requires isKindOfClass:[NSString class]] && !getPrefBool(requires)) return;
     NSArray *options = item[@"options"];
     if (![options isKindOfClass:[NSArray class]] || options.count == 0) {
         showDialog(@"No Options", @"No options available for this setting.");
         return;
     }
     id currentValueObj = getPrefObject(item[@"key"]) ?: item[@"default"];
+    if ([item[@"key"] isEqualToString:@"launcher.logo_style"]) {
+        currentValueObj = [LauncherLogoManager normalizedStyle:currentValueObj];
+    }
     NSString *currentValue = [currentValueObj isKindOfClass:[NSString class]] ? currentValueObj : [currentValueObj description];
 
     NSMutableArray *opts = [NSMutableArray array];
@@ -1830,6 +2169,8 @@ static BOOL isPercentPrefKey(NSString *key) {
         } else if ([item[@"key"] isEqualToString:@"launcher.language"]) {
             [self applyLanguageChange];
             return;
+        } else if ([item[@"key"] isEqualToString:@"launcher.logo_style"]) {
+            [LauncherLogoManager handleSelectedStyle:key];
         } else if ([item[@"key"] isEqualToString:@"general.mainsidebar_portrait"] ||
                    [item[@"key"] isEqualToString:@"general.mainsidebar_landscape"]) {
             // Main sidebar dock change: re-layout the root shell.
@@ -1889,15 +2230,18 @@ static BOOL isPercentPrefKey(NSString *key) {
 
     NSMutableDictionary *data = [NSMutableDictionary dictionary];
     data[@"format"] = @"amethyst-appearance";
-    data[@"version"] = @2;
+    data[@"version"] = @3;
     data[@"dark"] = dark;
     data[@"light"] = light;
 
     if ([defaults objectForKey:@"amethyst_bg_blur"]) data[@"amethyst_bg_blur"] = @([defaults floatForKey:@"amethyst_bg_blur"]);
     if ([defaults objectForKey:@"amethyst_ui_opacity"]) data[@"amethyst_ui_opacity"] = @([defaults floatForKey:@"amethyst_ui_opacity"]);
+    if ([defaults objectForKey:@"amethyst_card_opacity"]) data[@"amethyst_card_opacity"] = @([defaults floatForKey:@"amethyst_card_opacity"]);
 
     data[@"launcher.theme"] = getPrefObject(@"launcher.theme") ?: @"System";
     data[@"general.liquid_glass"] = @(getPrefBool(@"general.liquid_glass"));
+    data[@"general.liquid_glass_buttons"] = @(getPrefBool(@"general.liquid_glass_buttons"));
+    data[@"general.liquid_glass_use_cpu"] = @(getPrefBool(@"general.liquid_glass_use_cpu"));
 
     UIImage *bg = ThemeManager.shared.backgroundImage;
     if (bg) {
@@ -2035,6 +2379,9 @@ static BOOL isPercentPrefKey(NSString *key) {
     if ([dict objectForKey:@"amethyst_ui_opacity"]) {
         theme.uiOpacity = [dict[@"amethyst_ui_opacity"] floatValue];
     }
+    if ([dict objectForKey:@"amethyst_card_opacity"]) {
+        theme.cardOpacity = [dict[@"amethyst_card_opacity"] floatValue];
+    }
 
     NSString *imgB64 = dict[@"amethyst_bg_image_png"];
     if ([imgB64 isKindOfClass:[NSString class]] && imgB64.length > 0) {
@@ -2058,6 +2405,18 @@ static BOOL isPercentPrefKey(NSString *key) {
     if ([liquidGlass isKindOfClass:[NSNumber class]]) {
         setPrefBool(@"general.liquid_glass", [liquidGlass boolValue]);
         [[NSNotificationCenter defaultCenter] postNotificationName:LiquidGlassDidChangeNotification object:nil];
+        [[NSNotificationCenter defaultCenter] postNotificationName:ThemeDidChangeNotification object:nil];
+    }
+    id liquidGlassButtons = dict[@"general.liquid_glass_buttons"];
+    if ([liquidGlassButtons isKindOfClass:[NSNumber class]]) {
+        setPrefBool(@"general.liquid_glass_buttons", [liquidGlassButtons boolValue]);
+        [[NSNotificationCenter defaultCenter] postNotificationName:AmethystButtonGlassDidChangeNotification object:nil];
+    }
+    id liquidGlassUseCPU = dict[@"general.liquid_glass_use_cpu"];
+    if ([liquidGlassUseCPU isKindOfClass:[NSNumber class]]) {
+        setPrefBool(@"general.liquid_glass_use_cpu", [liquidGlassUseCPU boolValue]);
+        [[NSNotificationCenter defaultCenter] postNotificationName:LiquidGlassDidChangeNotification object:nil];
+        [[NSNotificationCenter defaultCenter] postNotificationName:AmethystButtonGlassDidChangeNotification object:nil];
     }
 
     [theme applyThemeToAllWindows];
@@ -2400,11 +2759,34 @@ static BOOL isPercentPrefKey(NSString *key) {
 }
 
 - (void)resetAppearance {
+    // Appearance rows backed by the launcher preference plist or other
+    // stores were skipped before, so a reset only reverted part of the tab.
+    setPrefObject(@"general.liquid_glass", @NO);
+    setPrefObject(@"general.liquid_glass_buttons", @NO);
+    setPrefObject(@"general.liquid_glass_use_cpu", @NO);
+    setPrefObject(@"general.mainsidebar_portrait", @"bottom");
+    setPrefObject(@"general.mainsidebar_landscape", @"left");
+    setPrefObject(@"appearance.launch_splash", @NO);
+    [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"appearance.splash_blur"];
+    [[FontManager shared] useSystemFont];
+
     [ThemeManager.shared resetAppearance];
+
+    [[NSNotificationCenter defaultCenter] postNotificationName:LiquidGlassDidChangeNotification object:nil];
+    [[NSNotificationCenter defaultCenter] postNotificationName:AmethystButtonGlassDidChangeNotification object:nil];
+    [[NSNotificationCenter defaultCenter] postNotificationName:ThemeDidChangeNotification object:nil];
     [self reloadTables];
 }
 
 - (void)navigateToVC:(NSString *)vcName title:(NSString *)title {
+    if ([vcName isEqualToString:@"WitchGuideViewController"]) {
+        MainCoordinator *coordinator = self.coordinator;
+        UIViewController *presenter = self.navigationController ?: self;
+        [presenter dismissViewControllerAnimated:YES completion:^{
+            [coordinator replayGuideTour];
+        }];
+        return;
+    }
     Class vcClass = NSClassFromString(vcName);
     if (!vcClass) {
         showDialog(localize(@"Not Available", nil), [NSString stringWithFormat:localize(@"%@ is not available in this build.", nil), title]);

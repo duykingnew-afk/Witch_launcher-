@@ -148,13 +148,14 @@ static BOOL PLPatchMachOPlatformForSlice(const char *path, struct mach_header_64
     uint8_t *imageHeaderPtr = (uint8_t*)header + sizeof(struct mach_header_64);
 
     struct load_command *command = (struct load_command *)imageHeaderPtr;
+    int activePlatform = dyld_get_active_platform();
     for(int i = 0; i < header->ncmds; i++) {
         if (command->cmd == LC_BUILD_VERSION) {
             struct build_version_command *buildver = (struct build_version_command *)command;
-            int activePlatform = dyld_get_active_platform();
-            if (buildver->platform == activePlatform) return NO; // it is already set, stop
-            buildver->platform = activePlatform; // set to current platform
-            changed = YES;
+            if (buildver->platform != activePlatform) {
+                buildver->platform = activePlatform; // set to current platform
+                changed = YES;
+            }
         } else if (command->cmd == LC_LOAD_DYLIB) {
             struct dylib_command *dylib = (struct dylib_command *)command;
             char *dylibName = (void *)dylib + dylib->dylib.name.offset;
@@ -235,10 +236,11 @@ static uint8_t *PLBuildAdHocSignature(const uint8_t *file, uint32_t codeLimit,
 
 // Rewrites the embedded ad-hoc signature of the (already patched) file so the
 // patched bytes stay covered by a valid signature.
-// `sliceBase` is the offset of the Mach-O slice inside the file (0 for a thin
-// binary), the load commands of the slice live at that offset.
+// `sliceBase`/`sliceSize` describe the Mach-O slice inside the file (0/fileSize
+// for a thin binary); all offsets in `info` are relative to the slice.
 static BOOL PLSignAdHocInPlace(const char *path, int fd, uint8_t **ioMap, size_t *ioFileSize,
-                               const PLMachOInfo *info, const char *ident, uint32_t sliceBase) {
+                               const PLMachOInfo *info, const char *ident, uint32_t sliceBase,
+                               uint32_t sliceSize) {
     if (info->codeSignatureCmdOff == 0) {
         // No signature area to update - the file stays unsigned and dyld will
         // have to fall back to its own handling.
@@ -246,12 +248,12 @@ static BOOL PLSignAdHocInPlace(const char *path, int fd, uint8_t **ioMap, size_t
     }
 
     uint8_t *map = *ioMap;
-    size_t fileSize = *ioFileSize;
+    uint8_t *slice = map + sliceBase;
     uint32_t dataoff = info->sigDataoff;
     uint32_t datasize = info->sigDatasize;
-    if (dataoff > fileSize) return NO;
-    if ((uint64_t)dataoff + datasize < fileSize) {
-        // Something follows the signature - leave such a file alone.
+    if (dataoff > sliceSize) return NO;
+    if ((uint64_t)dataoff + datasize > sliceSize) {
+        // The signature area cannot extend past the end of the slice.
         return NO;
     }
 
@@ -276,20 +278,20 @@ static BOOL PLSignAdHocInPlace(const char *path, int fd, uint8_t **ioMap, size_t
     }
 
     // The load command has to be final before the hashes are computed.
-    PLPutHost32(map + sliceBase + info->codeSignatureCmdOff + 8, dataoff);
-    PLPutHost32(map + sliceBase + info->codeSignatureCmdOff + 12, newSigSize);
+    PLPutHost32(slice + info->codeSignatureCmdOff + 8, dataoff);
+    PLPutHost32(slice + info->codeSignatureCmdOff + 12, newSigSize);
 
     uint32_t sigSize = 0;
-    uint8_t *sig = PLBuildAdHocSignature(map, dataoff, info->textVmsize, ident, &sigSize);
+    uint8_t *sig = PLBuildAdHocSignature(slice, dataoff, info->textVmsize, ident, &sigSize);
     if (sig == NULL) return NO;
     if (sigSize > newSigSize) {
         free(sig);
         return NO;
     }
-    memcpy(map + dataoff, sig, sigSize);
+    memcpy(slice + dataoff, sig, sigSize);
     // Wipe the rest of the old signature area so no stale blob is left behind.
     if (datasize > sigSize) {
-        memset(map + dataoff + sigSize, 0, datasize - sigSize);
+        memset(slice + dataoff + sigSize, 0, datasize - sigSize);
     }
     free(sig);
     return YES;
@@ -360,16 +362,24 @@ BOOL PLPatchMachOPlatformForFile(const char *path) {
     PLReadMachOInfo(slice, sliceSize, &info);
     uint32_t originalPlatform = info.platform;
 
+    uint32_t headerSize = (uint32_t)sizeof(struct mach_header_64) + ((struct mach_header_64 *)slice)->sizeofcmds;
+    uint8_t *headerBackup = NULL;
+    if (headerSize >= (uint32_t)sizeof(struct mach_header_64) && headerSize <= sliceSize) {
+        headerBackup = malloc(headerSize);
+        if (headerBackup != NULL) memcpy(headerBackup, slice, headerSize);
+    }
+
     BOOL patched = PLPatchMachOPlatformForSlice(path, (struct mach_header_64 *)slice);
     if (!patched) {
         // Nothing was modified - the file keeps its original signature.
+        free(headerBackup);
         munmap(map, size);
         close(fd);
         return NO;
     }
-    NSLog(@"[Witch] Patched the platform of %s", path);
+    NSLog(@"[Witch] Patched Mach-O load commands of %s", path);
 
-    // The platform byte is covered by the code signature, so the signature
+    // The patched bytes are covered by the code signature, so the signature
     // has to be rebuilt - otherwise the kernel refuses to map the patched file
     // executable on iOS 26+ and dyld drops the library.
     PLReadMachOInfo(slice, sliceSize, &info);
@@ -385,18 +395,22 @@ BOOL PLPatchMachOPlatformForFile(const char *path) {
     uint8_t *mutableMap = (uint8_t *)map;
     size_t mutableSize = size;
     uint32_t sliceBase = (uint32_t)(slice - (uint8_t *)map);
-    BOOL didSign = PLSignAdHocInPlace(path, fd, &mutableMap, &mutableSize, &info, ident, sliceBase);
+    BOOL didSign = PLSignAdHocInPlace(path, fd, &mutableMap, &mutableSize, &info, ident, sliceBase, sliceSize);
     if (didSign) {
         NSLog(@"[Witch] Re-signed %s after the platform patch (ad-hoc)", path);
     } else {
-        NSLog(@"[Witch] Could not re-sign %s after the platform patch - restoring the original platform", path);
-        // Put the platform back so the file keeps its original (valid)
-        // signature instead of being left with a broken one.
-        if (info.buildVersionCmdOff != 0) {
+        NSLog(@"[Witch] Could not re-sign %s after the Mach-O patch - restoring the original load commands", path);
+        // Put the original load commands back so the file keeps its original
+        // (valid) signature instead of being left with a broken one.
+        if (headerBackup != NULL) {
+            memcpy(slice, headerBackup, headerSize);
+            msync(mutableMap, mutableSize, MS_SYNC);
+        } else if (info.buildVersionCmdOff != 0) {
             PLPutHost32(mutableMap + sliceBase + info.buildVersionCmdOff + 8, originalPlatform);
             msync(mutableMap, mutableSize, MS_SYNC);
         }
     }
+    free(headerBackup);
 
     munmap(mutableMap, mutableSize);
     close(fd);

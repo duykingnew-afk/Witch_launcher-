@@ -17,14 +17,19 @@
 #include <signal.h>
 #include <setjmp.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <unistd.h>
 
 #include "utils.h"
 #include "config.h"
 #include "ZinkConfig.h"
 #include "MobileGLConfig.h"
+#include "SimpleFPEConfig.h"
 #include "TGLMTConfig.h"
+#include "GL4MetalConfig.h"
 #include "MemSampler.h"
+#import "RamDonor/WitchRamDonor.h"
+#import "RamDonor/WitchRamBudget.h"
 
 // MetalBridgeKit.framework (vendored in Frameworks/, dlopened for the
 // metal_macos renderer). Runtime link only: its ObjC classes do not exist
@@ -43,6 +48,11 @@
 #import "authenticator/BaseAuthenticator.h"
 static NSString *dhNativeLibPath = nil;
 
+// Invalidates a pending RAM-donation watchdog when a new launch starts or the
+// previous JVM returns, so a stale watchdog can never change the Jetsam limit
+// of a later session.
+static _Atomic(uint64_t) g_ramDonationWatchdogGeneration;
+
 // Forward declaration for DH fix
 static void checkAndAddDhNativeLibPath(NSString *versionId);
 static BOOL instanceHasTouchControllerMod(NSString *gameDir);
@@ -54,6 +64,10 @@ static uint64_t jitNowMs(void);
 // Defined in egl_bridge.m — returns total swap/frame count (advanced by the
 // game's CAMetalLayer once a window starts rendering).
 extern uint64_t pojavSwapCount(void);
+// Defined in egl_bridge.m — installs the frame counter for renderers that
+// never reach pojavInitOpenGL (native Vulkan / Metal mod). Must run before
+// JLI_Launch so the launch splash can see the very first presented frame.
+extern void PLInstallFrameCountHooks(void);
 
 // Defined in main.m — monotonic ms of the last stdout/stderr flush.
 uint64_t pojavLastLogWriteMs(void);
@@ -84,60 +98,43 @@ static size_t availableMemoryMB(void) {
 
 // Direct ByteBuffers (LWJGL/Sodium/Iris) default to a cap equal to -Xmx when
 // MaxDirectMemorySize is absent, so heap + direct can silently use 2x -Xmx
-// before the JVM even starts counting native/GPU memory. Reserve part of the
-// budget for them and cap the rest explicitly.
-static const int kDirectMemoryReserveMB = 320;
-// JVM native arenas, CodeCache/JIT mirror, the launcher itself and the
-// GL/Metal driver's own allocations. Kept deliberately conservative: the
-// 2 GiB per-process Jetsam ceiling does not grow with physical RAM.
-static const int kNativeReserveMB = 512;
-
-static int maxDirectMemoryMB(int heapMB) {
-    int direct = heapMB / 3;
+// before the JVM even starts counting native/GPU memory. The user's native
+// budget includes the JVM arenas, so the direct cap is the part above the
+// fixed 512 MB arena reserve.
+static int maxDirectMemoryMB(int nativeMB) {
+    int direct = nativeMB - 512;
     if (direct < 192) direct = 192;
     if (direct > 384) direct = 384;
     return direct;
 }
 
-// ParallelGC (see the -XX:+UseParallelGC flag below) reports
-// Runtime.maxMemory() as ~89% of -Xmx: the rest is kept back for the card
-// table and heap alignment. Size -Xmx up so the usable heap matches the
-// budget instead of silently losing 11% of it.
-static const double kHeapEffectiveRatio = 0.89;
+// MC <= 1.12.x allocates its chunk-rendering direct buffers in one burst when
+// a world is joined: ChunkRenderDispatcher creates (processors - 1) workers,
+// each owning a RegionRenderCacheBuilder with 2 buffer sets x 4 render layers
+// x 8 MiB BufferBuilder = 64 MiB of direct memory. On a 6-core phone that is
+// 320 MiB on top of the ~49 MiB baseline (LWJGL/Netty/OpenAL), which exceeds
+// the generic cap above and dies with "OutOfMemoryError: Direct buffer
+// memory" in BufferBuilder.<init> while joining the world. Size the cap for
+// that pool (plus baseline/headroom) on legacy versions only; the generic
+// cap stays for newer versions, whose direct usage the cap was tuned for.
+static BOOL isLegacy112ChunkVersion(NSString *versionId) {
+    if (versionId.length == 0) return NO;
+    const char *p = versionId.UTF8String;
+    while (*p && ((unsigned char)*p - '0' >= 10)) p++;
+    if (!*p) return NO;
+    long major = 0;
+    while ((unsigned char)*p - '0' < 10) { major = major * 10 + (*p - '0'); p++; }
+    if (*p != '.') return NO;
+    p++;
+    if ((unsigned char)*p - '0' >= 10) return NO;
+    long minor = 0;
+    while ((unsigned char)*p - '0' < 10) { minor = minor * 10 + (*p - '0'); p++; }
+    return major == 1 && minor <= 12;
+}
 
-// Caps the requested heap so Java heap + direct buffers + JVM native/GPU
-// overhead fit under the real Jetsam kill allowance. Physical RAM alone is a
-// bad basis: 6 GB devices were still killed after ~30 minutes with 1.5-1.8 GB
-// heaps because direct memory scaled with -Xmx and the process ceiling did not.
-static int capAllocationToJetsamAllowance(int allocmem) {
-    double physicalMB = (double)NSProcessInfo.processInfo.physicalMemory / 1048576.0;
-    size_t availableMem = availableMemoryMB();
-    // With the increased-memory-limit entitlement iOS raises this process's
-    // Jetsam allowance (~2 GB on a 3 GB device) and os_proc_available_memory()
-    // reports it, so trust that number. The old hard "50% of physical RAM"
-    // ceiling ignored the entitlement and left a 1.20.1 + Embeddium world load
-    // stuck in a Full-GC loop at 0-1 fps ("Preparing start region").
-    BOOL extended = getEntitlementValue(@"com.apple.developer.kernel.increased-memory-limit") ||
-                    getEntitlementValue(@"com.apple.private.memorystatus");
-    double budget;
-    if (availableMem > 0) {
-        double physShare = extended ? 0.68 : 0.50;
-        budget = MIN((double)availableMem * 0.88, physicalMB * physShare);
-    } else {
-        // Unknown Jetsam allowance: fall back to a conservative share of RAM.
-        budget = physicalMB * (extended ? 0.45 : 0.35);
-    }
-    int effectiveHeap = (int)budget - kDirectMemoryReserveMB - kNativeReserveMB;
-    if (effectiveHeap < 384) effectiveHeap = 384;
-    int maxHeap = (int)((double)effectiveHeap / kHeapEffectiveRatio);
-    if (maxHeap > 1536) maxHeap = 1536;
-    if (allocmem > maxHeap) {
-        NSLog(@"[JavaLauncher] RAM capped: %d MB -> %d MB (usable heap %.0f MB, budget=%.0f MB, available=%zu MB, physical=%.0f MB, extended=%d; direct/native reservation=%d MB)",
-              allocmem, maxHeap, maxHeap * kHeapEffectiveRatio, budget, availableMem, physicalMB,
-              extended, kDirectMemoryReserveMB + kNativeReserveMB);
-        return maxHeap;
-    }
-    return allocmem;
+static int legacy112DirectMemoryMB(void) {
+    NSInteger workers = MAX(1, [NSProcessInfo.processInfo processorCount] - 1);
+    return (int)(192 + workers * 64);
 }
 
 BOOL validateVirtualMemorySpace(size_t size) {
@@ -210,6 +207,7 @@ void init_loadDefaultEnv() {
     // MoltenVK 1.4.1 argument buffers break chunk lightmap texelFetch on A11
     // (world renders dark). Disable to keep lighting correct.
     setenv("MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS", "0", 1);
+    setenv("MVK_CONFIG_LIVE_CHECK_ALL_RESOURCES", "1", 1);
 
     // Runs JVM in a separate thread
     setenv("HACK_IGNORE_START_ON_FIRST_THREAD", "1", 1);
@@ -228,13 +226,14 @@ void init_loadCustomEnv() {
     NSLog(@"[JavaLauncher] Frame pacing: vsync=%@ maxFps=%@",
           vsyncOn ? @"on" : @"off", maxFps);
 
-    // Uncapped present. MoltenVK normally blocks the render thread inside
+    // Uncapped present. Metal normally blocks the render thread inside
     // -[CAMetalLayer nextDrawable] until the display releases a drawable, and
     // iOS releases them at the panel refresh rate - that block is what pins
-    // the game to 60 FPS on a 60 Hz screen. With this flag the layer stops
-    // blocking and frames that find no drawable are dropped instead, so the
-    // render loop runs at the speed the device can actually sustain.
-    // Only MoltenVK reads this, so the OpenGL/ANGLE path is unaffected.
+    // the game to 60 FPS on a 60 Hz screen. With this flag every CAMetalLayer
+    // backend stops blocking (GameSurfaceView) and frames that find no
+    // drawable are dropped instead; ANGLE Metal renders the frame into a
+    // private texture and drops it at swap, MoltenVK drops at present. Zink
+    // already presents through CALayer.contents without a drawable.
     BOOL uncapped = getPrefBool(@"video.uncapped");
     setenv("WITCH_UNCAPPED_PRESENT", uncapped ? "1" : "0", 1);
     setenv("AMETHYST_UNCAPPED", uncapped ? "1" : "0", 1);
@@ -373,6 +372,31 @@ void init_loadMobileGLConfig() {
     NSLog(@"[MobileGL] %@", [MobileGLConfig activeConfigSummary]);
 }
 
+void init_loadSimpleFPEConfig() {
+    // SimpleFPEWrapper is renderer-agnostic: it translates fixed-function GL
+    // on top of any EGL host. The per-renderer EGL path is chosen here, after
+    // the renderer configs above have settled their environment.
+    [SimpleFPEConfig applyEnvironmentFromPreferences];
+    NSLog(@"[SimpleFPE] %@", [SimpleFPEConfig activeConfigSummary]);
+}
+
+// Renderers whose GL path is an EGL host (or a GL wrapper in front of one).
+// TGLMT, Metal, MoltenVK and OSMesa have no EGL front-end to hand SFPEW.
+static BOOL rendererSupportsSimpleFPE(const char *glLibName) {
+    if (!glLibName) return NO;
+    if (strcmp(glLibName, RENDERER_NAME_MOBILEGL) == 0 ||
+        strcmp(glLibName, RENDERER_NAME_MOBILEGLUES) == 0 ||
+        strcmp(glLibName, RENDERER_NAME_MOBILEGLUES_OLD) == 0 ||
+        strcmp(glLibName, RENDERER_NAME_LTW) == 0 ||
+        strcmp(glLibName, RENDERER_NAME_MTL_ANGLE) == 0) {
+        return YES;
+    }
+    if (strncmp(glLibName, "libOSMesa", 9) == 0) {
+        return [ZinkConfig isZinkUsingEGL];
+    }
+    return NO;
+}
+
 void init_loadTGLMTConfig() {
     NSString *renderer = [PLProfiles resolveKeyForCurrentProfile:@"renderer"];
     if (![renderer isEqualToString:@ RENDERER_NAME_TGLMT]) {
@@ -383,6 +407,17 @@ void init_loadTGLMTConfig() {
     [TGLMTConfig applyEnvironmentFromPreferences];
     NSLog(@"[JavaLauncher] TGLMT config applied");
     NSLog(@"[TGLMT] %@", [TGLMTConfig activeConfigSummary]);
+}
+
+void init_loadGL4MetalConfig() {
+    NSString *renderer = [PLProfiles resolveKeyForCurrentProfile:@"renderer"];
+    if (![renderer isEqualToString:@ RENDERER_NAME_GL4METAL]) {
+        return;
+    }
+
+    [GL4MetalConfig applyEnvironmentFromPreferences];
+    NSLog(@"[JavaLauncher] GL4Metal config applied");
+    NSLog(@"[GL4Metal] %@", [GL4MetalConfig activeConfigSummary]);
 }
 
 void init_loadLTWConfig() {
@@ -689,6 +724,8 @@ int launchJVMWithArgs(NSString *username, id launchTarget, int width, int height
     init_loadLTWConfig();
     init_loadMobileGLConfig();
     init_loadTGLMTConfig();
+    init_loadGL4MetalConfig();
+    init_loadSimpleFPEConfig();
 
     DeviceGetJITFlags(YES);
     BOOL requiresDebugJITMapping = DeviceNeedsDebugJITMapping();
@@ -949,6 +986,12 @@ int launchJVMWithArgs(NSString *username, id launchTarget, int width, int height
     }
     NSLog(@"[JavaLauncher] RENDERER is set to %@\n", renderer);
     setenv("AMETHYST_RENDERER", renderer.UTF8String, 1);
+    // The launch splash waits on pojavSwapCount(). Vulkan and Metal-mod
+    // sessions create their window with GLFW_NO_API (or via the mod's own
+    // CAMetalLayer), so pojavInitOpenGL never runs and its frame counter would
+    // be installed too late / never. Install it now, while the final renderer
+    // is known and before the JVM can present its first frame.
+    PLInstallFrameCountHooks();
     // MC 26.x graphics-API forcing policy (video.graphics_backend_forcing pref).
     // Values match `--graphicsBackend` semantics: vulkan|opengl force that API,
     // "none" appends nothing so MC honors its own in-game "Graphics Backend"
@@ -1027,6 +1070,14 @@ int launchJVMWithArgs(NSString *username, id launchTarget, int width, int height
         // startup. MC 26.3 reaches that point before pojavInitOpenGL, so the
         // backend and environment must be ready here or proc_init() aborts.
         PLPreloadLTWBackend();
+    } else if ([renderer isEqualToString:@ RENDERER_NAME_MTL_ANGLE]) {
+        // libtinygl4angle_metal (Metal variant) and the canonical Vulkan pair
+        // are both dependencies of the two ANGLE images the app uses; the
+        // backend selected by the "ANGLE Backend" setting must be in the
+        // global scope before JLI_Launch (LWJGL loads libtinygl4angle during
+        // JVM startup, and the game resolves GL entry points through
+        // RTLD_DEFAULT). Idempotent — pojavInitOpenGL re-runs it.
+        PLPreloadTinyAngleBackend();
     }
 
     // The TouchController mod (0.3.1-alpha13+) only activates its iOS
@@ -1117,6 +1168,10 @@ int launchJVMWithArgs(NSString *username, id launchTarget, int width, int height
     setenv("JAVA_HOME", javaHome.UTF8String, 1);
     NSLog(@"[JavaLauncher] JAVA_HOME has been set to %@", javaHome);
 
+    // Register the libjvm image callback before libjli loads libjvm. The hook
+    // only rebinds libjvm's mmap GOT entry; it stays dormant until armed.
+    WitchRamDonorInstallJVMBridge();
+
     // ==================== Distant Horizons Fix ====================
     // Pre-extract and sign zstd-jni native library to avoid code signature error on iOS
     NSString *versionId = [PLProfiles resolveKeyForCurrentProfile:@"lastVersionId"];
@@ -1130,26 +1185,79 @@ int launchJVMWithArgs(NSString *username, id launchTarget, int width, int height
         getEntitlementValue(@"com.apple.developer.kernel.increased-memory-limit"),
         getEntitlementValue(@"com.apple.developer.kernel.extended-virtual-addressing"),
         getEntitlementValue(@"com.apple.security.cs.disable-library-validation"));
-    BOOL manualAllocation = !getPrefBool(@"java.auto_ram");
-    if (!manualAllocation) {
-        CGFloat autoRatio = getEntitlementValue(@"com.apple.private.memorystatus") ? 0.4 : 0.25;
-        allocmem = roundf((NSProcessInfo.processInfo.physicalMemory / 1048576) * autoRatio);
-    } else {
-        // Manual allocation: the JVM commits heap lazily, so -Xmx is a
-        // ceiling, but a ceiling above the Jetsam budget still kills the
-        // process before the game can plateau. Clamp it, don't just warn.
-        allocmem = getPrefInt(@"java.allocated_memory");
-    }
-    int requestedAlloc = allocmem;
-    allocmem = capAllocationToJetsamAllowance(allocmem);
-    if (manualAllocation && allocmem != requestedAlloc) {
+
+    WitchRamPlan ramPlan = WitchResolveRamPlan();
+    const int nativeMem = (int)ramPlan.nativeMB;
+    const BOOL manualAllocation = !ramPlan.autoHeap;
+    const int storedHeap = (int)getPrefInt(@"java.heap_memory");
+    const int maxHeap = (int)WitchMaxHeapMBForNative(nativeMem);
+    int safeHeap = (int)WitchSafeHeapMBForNative(nativeMem);
+    allocmem = (int)ramPlan.heapMB;
+    if (manualAllocation && storedHeap > maxHeap) {
         showDialog(localize(@"Warning", nil),
-            [NSString stringWithFormat:@"Your %d MB RAM setting exceeds the safe budget for this device/install. Witch reduced it to %d MB so Minecraft is not force-closed by iOS (Jetsam) mid-play. Lower the render distance or use Auto RAM for more headroom.",
-                requestedAlloc, allocmem]);
+            [NSString stringWithFormat:@"Total RAM is capped at 90%% of physical memory. Witch reduced the JVM heap to %d MB (native reserve %d MB).",
+                maxHeap, nativeMem]);
     }
-    int directmem = maxDirectMemoryMB(allocmem);
-    NSLog(@"[JavaLauncher] Max RAM allocation is set to %d MB (direct buffer cap %d MB)", allocmem, directmem);
-    if (!validateVirtualMemorySpace(allocmem)) {
+
+    BOOL donationActive = NO;
+    uint64_t donationPoolBytes = 0;
+    if (allocmem > safeHeap) {
+        donationPoolBytes = WitchRamDonationPoolBytesForHeapMB(allocmem);
+        if (WitchRamDonorPrepare(donationPoolBytes)) {
+            donationActive = YES;
+            NSLog(@"[JavaLauncher] RAM donation prepared: heap %d MB > Jetsam-safe %d MB, pool %llu MB",
+                  allocmem, safeHeap, donationPoolBytes >> 20);
+        } else {
+            const int fallbackHeap = MIN(allocmem, safeHeap);
+            NSLog(@"[JavaLauncher] RAM donation unavailable (%@); heap %d MB -> %d MB",
+                  WitchRamDonorLastError() ?: @"helper unavailable", allocmem, fallbackHeap);
+            if (manualAllocation) {
+                const BOOL liveContainerHelperOff =
+                    WitchRamDonorIsRunningInLiveContainer() &&
+                    WitchRamDonorLiveContainerHelperSupportKnown() &&
+                    !WitchRamDonorLiveContainerHelperSupportEnabled();
+                NSString *hint = liveContainerHelperOff
+                    ? @"Enable LiveContainer's helper processes for Witch and try again."
+                    : @"Keep the app installed normally (not only inside LiveContainer) and try again.";
+                showDialog(localize(@"Warning", nil),
+                    [NSString stringWithFormat:@"The RAM donation helper could not start, so Witch reduced the JVM heap to the Jetsam-safe %d MB. %@",
+                        fallbackHeap, hint]);
+            }
+            allocmem = fallbackHeap;
+        }
+    } else {
+        NSLog(@"[JavaLauncher] RAM donation not needed: heap %d MB <= Jetsam-safe %d MB",
+              allocmem, safeHeap);
+    }
+
+    if (allocmem < 384) allocmem = 384;
+    int directmem = maxDirectMemoryMB(nativeMem);
+    if (isLegacy112ChunkVersion(versionId)) {
+        const int legacyDirect = legacy112DirectMemoryMB();
+        if (legacyDirect > directmem) {
+            NSLog(@"[JavaLauncher] Legacy <=1.12 chunk-dispatcher direct need %d MB exceeds cap %d MB, raising direct cap",
+                  legacyDirect, directmem);
+            directmem = legacyDirect;
+        }
+    }
+    int totalMem = allocmem + nativeMem;
+    NSLog(@"[JavaLauncher] RAM plan: heap=%d MB native=%d MB total=%d MB (direct cap=%d MB, safe heap=%d MB, donation=%d)",
+          allocmem, nativeMem, totalMem, directmem, safeHeap, donationActive);
+    WitchSetJetsamLimitMB(donationActive ? nativeMem + 1024 : totalMem + 1024);
+
+    const int validationMB = allocmem + (donationActive ? 1024 : 0);
+    BOOL virtualMemoryOK = validateVirtualMemorySpace(validationMB);
+    if (!virtualMemoryOK && donationActive) {
+        NSLog(@"[JavaLauncher] Donation VA preflight failed; falling back to %d MB", safeHeap);
+        WitchRamDonorReleasePrepared();
+        WitchRamDonorKillDonors();
+        donationActive = NO;
+        allocmem = MIN(allocmem, safeHeap);
+        totalMem = allocmem + nativeMem;
+        WitchSetJetsamLimitMB(totalMem + 1024);
+        virtualMemoryOK = validateVirtualMemorySpace(allocmem);
+    }
+    if (!virtualMemoryOK) {
         UIKit_returnToSplitView();
         if (getEntitlementValue(@"com.apple.developer.kernel.increased-memory-limit")) {
             showDialog(localize(@"Error", nil), @"Insufficient contiguous virtual memory space. Lower memory allocation and try again.");
@@ -1158,6 +1266,20 @@ int launchJVMWithArgs(NSString *username, id launchTarget, int width, int height
         }
         return 1;
     }
+
+    // A launch can fail after the donation is prepared but before JLI_Launch
+    // (JIT checks, missing libjli/libjvm, VA preflight). Release the donor
+    // processes and shmem chunks on every one of those paths.
+    void (^releaseRamDonation)(void) = ^{
+        if (!donationActive) {
+            return;
+        }
+        atomic_fetch_add_explicit(&g_ramDonationWatchdogGeneration, 1,
+                                  memory_order_acq_rel);
+        WitchRamDonorDisarmHeap();
+        WitchRamDonorReleasePrepared();
+        WitchRamDonorKillDonors();
+    };
 
     int margc = -1;
     const char *margv[1000];
@@ -1247,6 +1369,16 @@ int launchJVMWithArgs(NSString *username, id launchTarget, int width, int height
     // native transport off, so it falls back to plain NIO - which is what
     // Minecraft uses on every non-Linux platform anyway.
     margv[++margc] = "-Dio.netty.transport.noNative=true";
+    // Essential world hosting prefers its QUIC transport whenever both peers
+    // advertise support through the ICE ufrag flag. Its QUIC backend is a
+    // host-native library (libnetty_quiche_osx_aarch_64 on this platform);
+    // on iOS the dyld bypass can only load it through the anonymous-mapping
+    // fallback, and the join then hangs forever on "Joining world..." right
+    // after "Using QUIC because both parties support it." in the log.
+    // Essential reads this property into IceManager.SUPPORTS_QUIC; disabling
+    // it makes both sides negotiate PseudoTCP (plain ice4j/UDP) instead,
+    // which is pure Java and works on iOS.
+    margv[++margc] = "-Dessential.sps.quic=false";
     // Voxy sizes its geometry SSBO from GL_MAX_SHADER_STORAGE_BLOCK_SIZE by
     // rounding up to the next power of two and then doubling it. MobileGL
     // advertises at most 512MB, so Voxy asks for 1GB even though Metal's
@@ -1306,6 +1438,9 @@ int launchJVMWithArgs(NSString *username, id launchTarget, int width, int height
             // (br_* table), không qua EGL.
             openglLibName = RENDERER_NAME_TGLMT;
             NSLog(@"[JavaLauncher] opengl.libname → %s (TGLMT native GL 4.6)", openglLibName);
+        } else if (strcmp(glLibName, RENDERER_NAME_GL4METAL) == 0) {
+            openglLibName = RENDERER_NAME_GL4METAL;
+            NSLog(@"[JavaLauncher] opengl.libname → %s (GL4Metal native GL 3.3)", openglLibName);
         } else if (strcmp(glLibName, RENDERER_NAME_METAL) == 0 ||
                    strcmp(glLibName, RENDERER_NAME_METAL_MACOS) == 0) {
             // MC 26.3's NativeLibrariesBootstrap calls GL.getFunctionProvider()
@@ -1355,6 +1490,17 @@ int launchJVMWithArgs(NSString *username, id launchTarget, int width, int height
             // this with libEGL_Mesa26.dylib.
             openglLibName = RENDERER_NAME_LTW;
             NSLog(@"[JavaLauncher] opengl.libname → %s (LTW GL wrapper)", openglLibName);
+        } else if (strcmp(glLibName, RENDERER_NAME_MTL_ANGLE) == 0) {
+            // TinyANGLE: when the "ANGLE Backend" setting is metal (default),
+            // load the Metal variant of the binary (libtinygl4angle_metal
+            // links the Metal pair instead of the canonical Vulkan pair).
+            // The Metal pair is pre-loaded before JLI_Launch; this makes LWJGL
+            // load the same image that owns the GL entry points.
+            NSString *angleBackend = PLAngleBackend();
+            openglLibName = [angleBackend isEqualToString:@"metal"]
+                ? "libtinygl4angle_metal.dylib" : RENDERER_NAME_MTL_ANGLE;
+            NSLog(@"[JavaLauncher] opengl.libname → %s (TinyANGLE, ANGLE Backend=%@)",
+                  openglLibName, angleBackend);
         } else if (strncmp(glLibName, "libOSMesa", 9) == 0 && [ZinkConfig isZinkUsingEGL]) {
             // Mesa 26.2.2 (EGL): LWJGL must resolve GL procs from libEGL.1.dylib
             openglLibName = "libEGL_Mesa26.dylib";
@@ -1362,6 +1508,35 @@ int launchJVMWithArgs(NSString *username, id launchTarget, int width, int height
         } else {
             openglLibName = glLibName;
             NSLog(@"[JavaLauncher] opengl.libname → %s (renderer default)", openglLibName);
+        }
+
+        // SimpleFPEWrapper is renderer-agnostic: it translates fixed-function
+        // GL on top of any EGL host. LWJGL loads the wrapper instead of the
+        // native GL library; SFPEW_EGL points at the exact EGL front-end
+        // chosen above (including MobileGlues' legacy image).
+        if ([SimpleFPEConfig isEnabledForCurrentProfile] &&
+            rendererSupportsSimpleFPE(glLibName)) {
+            NSString *eglPath = [SimpleFPEConfig eglLibraryPathForRenderer:renderer];
+            if ([renderer isEqualToString:@ RENDERER_NAME_MOBILEGLUES] &&
+                strcmp(openglLibName, RENDERER_NAME_MOBILEGLUES_OLD) == 0) {
+                eglPath = [[NSBundle mainBundle].privateFrameworksPath
+                    stringByAppendingPathComponent:@ RENDERER_NAME_MOBILEGLUES_OLD];
+            }
+            if (eglPath.length > 0) {
+                setenv("SFPEW_EGL", eglPath.fileSystemRepresentation, 1);
+                setenv("SFPEW_PERF", "1", 1);
+                setenv("SFPEW_PERF_INTERVAL", "50", 1);
+                setenv("SFPEW_TRACE", "1", 1);
+                NSLog(@"[JavaLauncher] SimpleFPEWrapper over %s (SFPEW_EGL=%@)",
+                      glLibName, eglPath.lastPathComponent);
+                openglLibName = RENDERER_NAME_SIMPLEFPE;
+            } else {
+                NSLog(@"[JavaLauncher] SimpleFPEWrapper requested but no EGL path for %s; using native",
+                      glLibName);
+            }
+        } else if ([SimpleFPEConfig isPreferenceEnabled]) {
+            NSLog(@"[JavaLauncher] SimpleFPEWrapper preference ignored: %s is not an EGL renderer",
+                  glLibName);
         }
         // Absolute Frameworks path is required so LWJGL's Library.loadNative
         // takes the direct-load path and never resolves through
@@ -1421,6 +1596,7 @@ int launchJVMWithArgs(NSString *username, id launchTarget, int width, int height
     // so the result is libspirv-cross-c-shared.0.dylib (not
     // liblibspirv-cross-c-shared.0.dylib.dylib).
     margv[++margc] = "-Dorg.lwjgl.spvc.libname=spirv-cross-c-shared.0";
+    margv[++margc] = "-Dmetallum.platform=ios-arm64";
 
     NSString *librariesPath = [NSString stringWithFormat:@"%@/libs", NSBundle.mainBundle.bundlePath];
     margv[++margc] = [NSString stringWithFormat:@"-javaagent:%@/cacio-init-agent.jar=", librariesPath].UTF8String;
@@ -1558,6 +1734,7 @@ int launchJVMWithArgs(NSString *username, id launchTarget, int width, int height
              @"(Or set debug.debug_mirror_mapped_code_cache=0 for the classic path.)\n\n"
              @"Please send Documents/JITReport-latest.txt with your report.");
         [PLLogOutputView handleExitCode:1];
+        releaseRamDonation();
         return 1;
     }
     if (mirrorEnabled && !preflightOK) {
@@ -1571,6 +1748,7 @@ int launchJVMWithArgs(NSString *username, id launchTarget, int width, int height
              @"(Or set debug.debug_mirror_mapped_code_cache=0 for the classic path.)\n\n"
              @"Please send Documents/JITReport-latest.txt with your report.");
         [PLLogOutputView handleExitCode:1];
+        releaseRamDonation();
         return 1;
     }
     if (mirrorEnabled) {
@@ -1623,6 +1801,29 @@ int launchJVMWithArgs(NSString *username, id launchTarget, int width, int height
         }
     } else {
         NSLog(@"[JavaLauncher] MirrorMappedCodeCache disabled on iOS %ld.%ld (classic JIT26 path)", (long)NSProcessInfo.processInfo.operatingSystemVersion.majorVersion, (long)NSProcessInfo.processInfo.operatingSystemVersion.minorVersion);
+
+        // JDK 8 aarch64 caps the code cache at 128 MB and commits it lazily
+        // (CodeCacheExpansionSize chunks, mprotect RW per chunk). In the
+        // RLCraft run of 2026-12-05 23:55 that lazy expansion started failing
+        // at ~37.5 MB committed ("CodeCache is full ... not enough contiguous
+        // free space left"), so HotSpot disabled the JIT compiler mid-load and
+        // the rest of the game ran in the interpreter (10-50x slower). Commit
+        // the whole reservation at VM init so no runtime expansion is needed;
+        // untouched pages stay zero-fill, and UseCodeCacheFlushing (default)
+        // recycles cold nmethods once the cache fills.
+        //
+        // Settings > Java > Auto code cache keeps the previous fixed 128 MB
+        // pre-commit behavior; turning Auto off uses the code cache slider
+        // (32..512 MB). The same value feeds both flags because Initial must
+        // never exceed Reserved; pre-committing Reserved at VM init is the
+        // whole point.
+        BOOL codeCacheAuto = getPrefBool(@"java.code_cache_auto");
+        NSInteger codeCacheMB = codeCacheAuto ? 128 : getPrefInt(@"java.code_cache_size");
+        if (codeCacheMB < 32) codeCacheMB = 32;
+        if (codeCacheMB > 512) codeCacheMB = 512;
+        margv[++margc] = [NSString stringWithFormat:@"-XX:ReservedCodeCacheSize=%ldm", (long)codeCacheMB].UTF8String;
+        margv[++margc] = [NSString stringWithFormat:@"-XX:InitialCodeCacheSize=%ldm", (long)codeCacheMB].UTF8String;
+        NSLog(@"[JavaLauncher] CodeCache pre-commit %ld MB (classic JIT path, %@)", (long)codeCacheMB, codeCacheAuto ? @"auto" : @"manual");
     }
 
     // Disable Forge 1.16.x early progress window
@@ -1665,6 +1866,7 @@ int launchJVMWithArgs(NSString *username, id launchTarget, int width, int height
         NSLog(@"[Init] JLI lib = NULL: %s", error);
         UIKit_returnToSplitView();
         showDialog(localize(@"Error", nil), @(error));
+        releaseRamDonation();
         return 1;
     }
     if (needsMirrorJITPrepare) {
@@ -1677,6 +1879,7 @@ int launchJVMWithArgs(NSString *username, id launchTarget, int width, int height
             UIKit_returnToSplitView();
             showDialog(localize(@"Error", nil),
                 [NSString stringWithFormat:@"Java runtime is missing libjvm.dylib at:\n%@", libjvmPath]);
+            releaseRamDonation();
             return 1;
         }
         void *libjvm = dlopen(libjvmPath.UTF8String, RTLD_NOW | RTLD_GLOBAL);
@@ -1690,6 +1893,7 @@ int launchJVMWithArgs(NSString *username, id launchTarget, int width, int height
                      @"%@\n\n"
                      @"Reinstall the app or rebuild with “make jre” to re-download the JRE.",
                     error ? @(error) : @"unknown error"]);
+            releaseRamDonation();
             return 1;
         }
         NSLog(@"[JavaLauncher] libjvm preloaded at %p", libjvm);
@@ -1709,6 +1913,7 @@ int launchJVMWithArgs(NSString *username, id launchTarget, int width, int height
                  @"Rebuild with “make jre” (which runs scripts/patch_libjvm_mirror_brk.py + "
                  @"scripts/patch_libjvm_jit_alloc.py) and reinstall the app.");
             [PLLogOutputView handleExitCode:1];
+            releaseRamDonation();
             return 1;
         }
         rebind_jit_vm_hooks_after_libjvm_load();
@@ -1824,6 +2029,7 @@ int launchJVMWithArgs(NSString *username, id launchTarget, int width, int height
 
     if (NULL == pJLI_Launch) {
         NSLog(@"[Init] JLI_Launch = NULL");
+        releaseRamDonation();
         return -2;
     }
 
@@ -1876,10 +2082,10 @@ int launchJVMWithArgs(NSString *username, id launchTarget, int width, int height
     startJVMStartupWatchdog(jit26Handshake, jitNowMs());
 
     // Footprint sampler for Jetsam diagnosis (native + GPU memory invisible
-    // to JVM heap stats). Logs every 2s until the process dies.
-    // Fully gated by debug.mem_sample_log (Developer switch, default ON):
-    // OFF = zero [MemSample]/[MobileGL-MemStats] lines, no timer at all.
-    // A missing key (old installs) means ON.
+    // to JVM heap stats). Samples every 2s until the process dies.
+    // debug.mem_sample_log (Developer switch) gates only the diagnostic log
+    // lines/dumps: the sampler timer and its 75%/90% RAM warning dialog run
+    // either way. A missing key (old installs) means logging ON.
     id memLogPref = getPrefObject(@"debug.mem_sample_log");
     BOOL memLogEnabled = memLogPref ? [memLogPref boolValue] : YES;
     WitchMemSamplerSetEnabled(memLogEnabled);
@@ -1905,6 +2111,39 @@ int launchJVMWithArgs(NSString *username, id launchTarget, int width, int height
         NSLog(@"[JavaLauncher] Working directory -> %@", gameDir);
     }
 
+    if (donationActive && donationPoolBytes > 0) {
+        WitchRamDonorArmHeap((uint64_t)allocmem * 1024ull * 1024ull,
+                             donationPoolBytes, totalMem + 1024);
+        const uint64_t generation =
+            atomic_fetch_add_explicit(&g_ramDonationWatchdogGeneration, 1,
+                                      memory_order_acq_rel) + 1;
+        const int fallbackJetsamMB = totalMem + 1024;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(60 * NSEC_PER_SEC)),
+                       dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            if (atomic_load_explicit(&g_ramDonationWatchdogGeneration,
+                                     memory_order_acquire) != generation) {
+                return;
+            }
+            if (WitchRamDonorJVMBridgeDidOverlayHeap()) {
+                return;
+            }
+            // The JVM reserved its heap without hitting the hook (or HotSpot
+            // never reserved one). The app-wide Jetsam limit was already
+            // lowered to native + 1 GB for the donation path, so restore the
+            // fallback headroom before native/heap growth gets the app killed.
+            NSLog(@"[RamLauncher] No donor-backed heap after 60s; releasing donation and requesting Jetsam limit %d MB",
+                  fallbackJetsamMB);
+            WitchSetJetsamLimitMB(fallbackJetsamMB);
+            WitchRamDonorDisarmHeap();
+            WitchRamDonorReleasePrepared();
+            WitchRamDonorKillDonors();
+        });
+    } else {
+        atomic_fetch_add_explicit(&g_ramDonationWatchdogGeneration, 1,
+                                  memory_order_acq_rel);
+        WitchRamDonorDisarmHeap();
+    }
+
     jint jliResult = pJLI_Launch(++margc, margv,
                    0, NULL, // sizeof(const_jargs) / sizeof(char *), const_jargs,
                    0, NULL, // sizeof(const_appclasspath) / sizeof(char *), const_appclasspath,
@@ -1918,6 +2157,7 @@ int launchJVMWithArgs(NSString *username, id launchTarget, int width, int height
     // The JVM is gone once JLI_Launch returns. A later memory warning must not
     // dial the old JavaVM pointer in WitchMemoryPressure's System.gc() path.
     runtimeJavaVMPtr = NULL;
+    releaseRamDonation();
     // The JIT trap guard guarded the whole launch; its scope cleanup restores
     // the disposition the process had before it.
     return jliResult;

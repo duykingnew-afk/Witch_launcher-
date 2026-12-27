@@ -1,6 +1,9 @@
 #import "AmethystRootViewController.h"
 #import "TopBarView.h"
 #import "RightPanelViewController.h"
+#import "AccountViewController.h"
+#import "VersionBrowserViewController.h"
+#import "ModListViewController.h"
 #import "ThemeManager.h"
 #import "TransitionAnimator.h"
 #import "MainCoordinator.h"
@@ -58,6 +61,7 @@
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(updateColors) name:ThemeDidChangeNotification object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(updateShellBorderPath) name:ShellBorderDidChangeNotification object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(updateColors) name:AmethystBlurIntensityDidChangeNotification object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(updateColors) name:LiquidGlassDidChangeNotification object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(updateFloatingLaunch) name:DownloadTasksDidChangeNotification object:nil];
     [self updateColors];
     [self updateFloatingLaunch];
@@ -240,9 +244,17 @@
     return isPortrait ? @"bottom" : @"left";
 }
 
+- (CGFloat)sidebarRailWidth {
+    return [UIView lg_isEnabled] ? 56.0 : 48.0;
+}
+
+- (CGFloat)sidebarBarHeight {
+    return [UIView lg_isEnabled] ? 72.0 : 64.0;
+}
+
 - (CGRect)sidebarFrameForPosition:(NSString *)pos frameX:(CGFloat)frameX frameW:(CGFloat)frameW contentTop:(CGFloat)contentTop contentHeight:(CGFloat)contentHeight rightPanelWidth:(CGFloat)rightPanelWidth safeArea:(UIEdgeInsets)safeArea bounds:(CGRect)bounds {
-    const CGFloat rail = 48.0;
-    const CGFloat barH = 64.0;
+    const CGFloat rail = [self sidebarRailWidth];
+    const CGFloat barH = [self sidebarBarHeight];
     BOOL bottom = [pos isEqualToString:@"bottom"];
     _sidebarVC.horizontal = bottom;
     // The right panel is a fixed overlay on the right edge of the shell; the
@@ -258,8 +270,8 @@
 }
 
 - (CGRect)contentFrameForSidebarPosition:(NSString *)pos frameX:(CGFloat)frameX frameW:(CGFloat)frameW contentTop:(CGFloat)contentTop contentHeight:(CGFloat)contentHeight rightPanelWidth:(CGFloat)rightPanelWidth innerGap:(CGFloat)innerGap safeArea:(UIEdgeInsets)safeArea bounds:(CGRect)bounds {
-    const CGFloat rail = 48.0;
-    const CGFloat barH = 64.0;
+    const CGFloat rail = [self sidebarRailWidth];
+    const CGFloat barH = [self sidebarBarHeight];
     if ([pos isEqualToString:@"bottom"]) {
         CGFloat h = contentHeight - barH - innerGap;
         return CGRectMake(frameX + innerGap, contentTop, frameW - rightPanelWidth - innerGap * 2, MAX(h, 0));
@@ -307,6 +319,27 @@
     [UIViewController attemptRotationToDeviceOrientation];
 }
 
+// The root view's cached safe-area insets can lag one layout pass behind a
+// rotation (and behind applyUIScaleToRootView rewriting its bounds). The
+// window's insets are authoritative for the current orientation, so derive
+// the shell's insets from them, converted into the zoomed virtual canvas.
+- (UIEdgeInsets)currentSafeAreaInsets {
+    UIEdgeInsets insets = self.view.safeAreaInsets;
+    UIWindow *window = self.view.window;
+    if (!window) return insets;
+    CGRect winBounds = window.bounds;
+    CGRect viewFrame = self.view.frame;
+    if (fabs(viewFrame.size.width - winBounds.size.width) > 0.5 ||
+        fabs(viewFrame.size.height - winBounds.size.height) > 0.5) {
+        return insets;
+    }
+    CGFloat scale = ThemeManager.shared.uiScale;
+    if (scale <= 0.001) scale = 1.0;
+    UIEdgeInsets winInsets = window.safeAreaInsets;
+    return UIEdgeInsetsMake(winInsets.top / scale, winInsets.left / scale,
+                            winInsets.bottom / scale, winInsets.right / scale);
+}
+
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
 
@@ -337,7 +370,7 @@
     CGFloat fGap = MAX(0.0, MIN([shellDefs floatForKey:@"amethyst_shell_gap"], 12.0));
     CGFloat innerGap = MAX(0.0, MIN([shellDefs floatForKey:@"amethyst_shell_inner_gap"], 12.0));
 
-    UIEdgeInsets safeArea = self.view.safeAreaInsets;
+    UIEdgeInsets safeArea = [self currentSafeAreaInsets];
 
     CGFloat topBarY = safeArea.top;
 
@@ -363,13 +396,13 @@
                                                                          rightPanelWidth:rightPanelWidth
                                                                                 safeArea:safeArea bounds:bounds];
     // Square top corners: the bar sits flush under the top bar — rounding the
-    // T-junction leaves ugly notches.
+    // T-junction leaves ugly notches. Only the bottom edge may stay rounded.
     if ([[self sidebarPositionForPortrait:isPortrait] isEqualToString:@"right"]) {
-        [self styleFloatingView:_sidebarVC.view corners:kCALayerMaxXMinYCorner | kCALayerMaxXMaxYCorner];
+        [self styleFloatingView:_sidebarVC.view corners:kCALayerMaxXMaxYCorner];
     } else if ([[self sidebarPositionForPortrait:isPortrait] isEqualToString:@"bottom"]) {
         [self styleFloatingView:_sidebarVC.view corners:kCALayerMinXMaxYCorner | kCALayerMaxXMaxYCorner];
     } else {
-        [self styleFloatingView:_sidebarVC.view corners:kCALayerMinXMinYCorner | kCALayerMinXMaxYCorner];
+        [self styleFloatingView:_sidebarVC.view corners:kCALayerMinXMaxYCorner];
     }
     _sidebarBorder.hidden = YES;
 
@@ -392,7 +425,7 @@
         CGFloat btnSize = 64.0;
         CGFloat margin = 16.0;
         BOOL sideBottom = [[self sidebarPositionForPortrait:YES] isEqualToString:@"bottom"];
-        CGFloat bottomPad = safeArea.bottom + margin + (sideBottom ? (64.0 + 8.0) : 0.0);
+        CGFloat bottomPad = safeArea.bottom + margin + (sideBottom ? ([self sidebarBarHeight] + 8.0) : 0.0);
         _floatingLaunchBtn.frame = CGRectMake(bounds.size.width - rightInset - margin - btnSize,
                                               bounds.size.height - bottomPad - btnSize,
                                               btnSize, btnSize);
@@ -464,7 +497,10 @@
 
 - (void)viewSafeAreaInsetsDidChange {
     [super viewSafeAreaInsetsDidChange];
+    // Re-run the shell layout immediately with the fresh insets instead of
+    // waiting for a later pass (rotation used to leave the top bar offset).
     [self.view setNeedsLayout];
+    [self.view layoutIfNeeded];
 }
 
 - (UIInterfaceOrientationMask)supportedInterfaceOrientations {
@@ -476,7 +512,15 @@
     self.view.backgroundColor = theme.backgroundColor;
     _sidebarBorder.backgroundColor = theme.separatorColor;
     [self styleFloatingView:_topBar corners:kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner];
-    [self styleFloatingView:_sidebarVC.view corners:kCALayerMinXMaxYCorner];
+    BOOL isPortrait = self.view.bounds.size.width < self.view.bounds.size.height;
+    NSString *sidebarPos = [self sidebarPositionForPortrait:isPortrait];
+    if ([sidebarPos isEqualToString:@"right"]) {
+        [self styleFloatingView:_sidebarVC.view corners:kCALayerMaxXMaxYCorner];
+    } else if ([sidebarPos isEqualToString:@"bottom"]) {
+        [self styleFloatingView:_sidebarVC.view corners:kCALayerMinXMaxYCorner | kCALayerMaxXMaxYCorner];
+    } else {
+        [self styleFloatingView:_sidebarVC.view corners:kCALayerMinXMaxYCorner];
+    }
     [self styleFloatingView:_rightPanelVC.view corners:kCALayerMaxXMaxYCorner];
     [self updateShellBorderPath];
     [self.view setNeedsLayout];
@@ -651,6 +695,15 @@
         // drift away from the zoomed layout; re-assert the scale once the
         // rotation settles.
         [ThemeManager.shared applyUIScaleToAllWindows];
+        // The window's safe area can settle one runloop after the rotation
+        // animation ends. Lay out now and once more on the next tick so the
+        // top bar and shell never keep the previous orientation's inset.
+        [self.view setNeedsLayout];
+        [self.view layoutIfNeeded];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self.view setNeedsLayout];
+            [self.view layoutIfNeeded];
+        });
     }];
 }
 
@@ -733,6 +786,67 @@
     [self presentViewController:nav animated:animated completion:nil];
 }
 
+- (UIView *)witchTourTargetViewForIdentifier:(NSString *)identifier {
+    if (identifier.length == 0) return nil;
+    if ([identifier hasPrefix:@"account."] || [identifier hasPrefix:@"versions."]) {
+        UIViewController *presented = self.presentedViewController;
+        if ([presented isKindOfClass:[UINavigationController class]]) {
+            presented = ((UINavigationController *)presented).topViewController;
+        }
+        if ([presented isKindOfClass:[AccountViewController class]]) {
+            UIView *view = [(AccountViewController *)presented witchTourTargetViewForIdentifier:identifier];
+            return (view.hidden || view.window == nil) ? nil : view;
+        }
+        if ([presented isKindOfClass:[VersionBrowserViewController class]]) {
+            UIView *view = [(VersionBrowserViewController *)presented witchTourTargetViewForIdentifier:identifier];
+            return (view.hidden || view.window == nil) ? nil : view;
+        }
+        return nil;
+    }
+    if ([identifier hasPrefix:@"mod."]) {
+        UIViewController *content = self.currentContentVC;
+        if ([content isKindOfClass:[UINavigationController class]]) {
+            content = ((UINavigationController *)content).topViewController;
+        }
+        if ([content isKindOfClass:[ModListViewController class]]) {
+            UIView *view = [(ModListViewController *)content witchTourTargetViewForIdentifier:identifier];
+            return (view.hidden || view.window == nil) ? nil : view;
+        }
+        return nil;
+    }
+    if ([identifier hasPrefix:@"topbar."]) {
+        UIView *view = [self.topBar witchTourControlViewForIdentifier:identifier];
+        return view.hidden ? nil : view;
+    }
+    if ([identifier hasPrefix:@"sidebar."]) {
+        SidebarTab tab = SidebarTabGame;
+        if ([identifier isEqualToString:@"sidebar.game"]) tab = SidebarTabGame;
+        else if ([identifier isEqualToString:@"sidebar.mod"]) tab = SidebarTabMod;
+        else if ([identifier isEqualToString:@"sidebar.modpack"]) tab = SidebarTabModpack;
+        else if ([identifier isEqualToString:@"sidebar.shader"]) tab = SidebarTabShader;
+        else if ([identifier isEqualToString:@"sidebar.resourcepack"]) tab = SidebarTabResourcePack;
+        else if ([identifier isEqualToString:@"sidebar.maps"]) tab = SidebarTabMap;
+        else return nil;
+        UIView *view = [self.sidebarVC witchTourTabViewForTab:tab];
+        return (view.hidden || view.superview == nil) ? nil : view;
+    }
+    BOOL portrait = self.view.bounds.size.width < self.view.bounds.size.height;
+    if ([identifier isEqualToString:@"launch"]) {
+        if (portrait) return _floatingLaunchBtn.hidden ? nil : _floatingLaunchBtn;
+        return self.rightPanelVC.launchButton;
+    }
+    if ([identifier isEqualToString:@"panel.account"] || [identifier isEqualToString:@"panel.versions"] || [identifier isEqualToString:@"panel.addVersion"]) {
+        if (portrait) return _quickPanelBtn.hidden ? nil : _quickPanelBtn;
+        return [self.rightPanelVC witchTourTargetViewForIdentifier:identifier];
+    }
+    if ([identifier isEqualToString:@"panel.backup"]) {
+        if (portrait) return nil;
+        return [self.rightPanelVC witchTourTargetViewForIdentifier:identifier];
+    }
+    if ([identifier isEqualToString:@"content"]) return _contentContainer;
+    return nil;
+}
+
 #pragma mark - SidebarDelegate
 
 - (void)sidebarDidSelectTab:(SidebarTab)tab {
@@ -806,7 +920,7 @@
 }
 
 - (void)layoutQuickPanel:(BOOL)visible {
-    UIEdgeInsets safeArea = self.view.safeAreaInsets;
+    UIEdgeInsets safeArea = [self currentSafeAreaInsets];
     CGFloat w = [self quickPanelWidth];
     CGFloat top = safeArea.top + 2 + 44.0;
     CGFloat h = self.view.bounds.size.height - top - safeArea.bottom - 5.0;

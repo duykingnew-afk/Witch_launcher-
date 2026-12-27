@@ -22,6 +22,10 @@ extern NSString * const InstalledItemCategoryResourcePack;
 @property (class, readonly) InstalledModsManager *shared;
 
 // --- Directories for the current profile ---
+// Folder key of the version currently selected for launch (full version id,
+// e.g. "fabric-loader-0.16.9-1.21.4"), never the bare MC release for modded
+// profiles. Falls back to the selected launcher profile's lastVersionId.
+- (NSString *)versionKeyForCurrentProfile;
 - (NSString *)modsDirForCurrentProfile;
 - (NSString *)resourcePacksDirForCurrentProfile;
 - (NSString *)shaderPacksDirForCurrentProfile;
@@ -103,5 +107,18 @@ extern NSString * const InstalledItemCategoryResourcePack;
 - (BOOL)isEnabledForFilename:(NSString *)filename category:(NSString *)category profile:(NSDictionary *)profile;
 - (BOOL)setEnabled:(BOOL)enabled forFilename:(NSString *)filename category:(NSString *)category;
 - (BOOL)setEnabled:(BOOL)enabled forFilename:(NSString *)filename category:(NSString *)category profile:(NSDictionary *)profile;
+
+// Bulk on/off for every manifest item in a category. Moves only the files
+// whose state actually changes, posts one InstalledModsDidChangeNotification
+// when anything moved, and returns the number of files changed.
+- (NSInteger)setEnabledForAll:(BOOL)enabled category:(NSString *)category;
+- (NSInteger)setEnabledForAll:(BOOL)enabled category:(NSString *)category profile:(NSDictionary *)profile;
+
+// Bulk on/off for every file on disk in a category, including files imported
+// manually (not tracked in the manifest) and files currently in off/. Posts
+// one InstalledModsDidChangeNotification when anything moved, and returns the
+// number of files changed.
+- (NSInteger)setEnabledForAllFiles:(BOOL)enabled category:(NSString *)category;
+- (NSInteger)setEnabledForAllFiles:(BOOL)enabled category:(NSString *)category profile:(NSDictionary *)profile;
 
 @end

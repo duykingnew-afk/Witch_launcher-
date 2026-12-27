@@ -3,7 +3,7 @@
 #import "MarkdownRenderer.h"
 #import "CreditsService.h"
 #import "LauncherPreferences.h"
-#import "config.h"
+#import "LauncherLogoManager.h"
 #import "AmethystBlurView.h"
 #import "AppSheet.h"
 #import "utils.h"
@@ -12,8 +12,20 @@
 static NSString *const NewsURLString = @"https://raw.githubusercontent.com/Witch-Launcher/Witch_launcher/refs/heads/main/news.md";
 static const NSTimeInterval NewsRefreshInterval = 300.0; // 5 minutes
 
+static BOOL WitchNewsMarkdownIsValid(NSString *markdown) {
+    if (markdown.length == 0) return NO;
+    NSString *trimmed = [markdown stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if ([trimmed hasPrefix:@"\uFEFF"]) trimmed = [trimmed substringFromIndex:1];
+    if (trimmed.length == 0 || [trimmed hasPrefix:@"<"]) return NO;
+    for (NSString *line in [markdown componentsSeparatedByString:@"\n"]) {
+        if ([line hasPrefix:@"# "]) return YES;
+    }
+    return NO;
+}
+
 @interface MainMenuViewController () <WKNavigationDelegate>
 @property (nonatomic) WKWebView *webView;
+@property (nonatomic) UIView *menuCard;
 @property (nonatomic) UIImageView *logoImageView;
 @property (nonatomic) UILabel *titleLabel;
 @property (nonatomic) UILabel *versionLabel;
@@ -26,24 +38,26 @@ static const NSTimeInterval NewsRefreshInterval = 300.0; // 5 minutes
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    // Frosted rounded card behind the whole main-menu content
-    UIView *_menuCard = [[UIView alloc] init];
+    // Frosted card behind the whole main-menu content. Same full-width card
+    // proportions as the list tables in the other tabs.
+    _menuCard = [[UIView alloc] init];
     _menuCard.translatesAutoresizingMaskIntoConstraints = NO;
-    _menuCard.layer.cornerRadius = 22;
+    _menuCard.layer.cornerRadius = 8;
     _menuCard.layer.borderWidth = 1;
-    _menuCard.layer.borderColor = [ThemeManager.shared.accentColor colorWithAlphaComponent:0.35].CGColor;
+    _menuCard.layer.borderColor = [ThemeManager.shared.accentColor colorWithAlphaComponent:0.45].CGColor;
     _menuCard.clipsToBounds = YES;
     [self.view insertSubview:_menuCard atIndex:0];
     [AmethystBlurView installInView:_menuCard];
     [NSLayoutConstraint activateConstraints:@[
         [_menuCard.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:8],
         [_menuCard.bottomAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.bottomAnchor constant:-8],
-        [_menuCard.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:14],
-        [_menuCard.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-14],
+        [_menuCard.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [_menuCard.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
     ]];
     [self setup];
     [CreditsService.shared refreshIfNeeded];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(updateColors) name:ThemeDidChangeNotification object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(logoDidChange) name:LauncherLogoDidChangeNotification object:nil];
     [self updateColors];
     [self loadNews];
     [self startNewsRefreshTimer];
@@ -99,7 +113,7 @@ static const NSTimeInterval NewsRefreshInterval = 300.0; // 5 minutes
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     [self loadNews];
-    _logoImageView.image = [UIImage imageNamed:[self logoImageName]];
+    _logoImageView.image = [LauncherLogoManager currentLogoImage];
 }
 
 - (void)dealloc {
@@ -117,7 +131,7 @@ static const NSTimeInterval NewsRefreshInterval = 300.0; // 5 minutes
 }
 
 - (void)setup {
-    _logoImageView = [[UIImageView alloc] initWithImage:[UIImage imageNamed:[self logoImageName]]];
+    _logoImageView = [[UIImageView alloc] initWithImage:[LauncherLogoManager currentLogoImage]];
     _logoImageView.translatesAutoresizingMaskIntoConstraints = NO;
     _logoImageView.contentMode = UIViewContentModeScaleAspectFit;
     _logoImageView.layer.cornerRadius = 10;
@@ -181,26 +195,34 @@ static const NSTimeInterval NewsRefreshInterval = 300.0; // 5 minutes
 - (void)loadNews {
     NSURL *url = [NSURL URLWithString:NewsURLString];
     [[NSURLSession.sharedSession dataTaskWithURL:url completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        NSString *markdown = nil;
+        NSHTTPURLResponse *http = [response isKindOfClass:[NSHTTPURLResponse class]] ? (NSHTTPURLResponse *)response : nil;
+        BOOL httpOK = (http == nil) || (http.statusCode / 100 == 2);
+        NSString *mime = http.MIMEType.lowercaseString;
+        BOOL isHTML = [mime isEqualToString:@"text/html"] || [mime isEqualToString:@"application/xhtml+xml"];
+        if (!error && httpOK && !isHTML && data.length > 0) {
+            NSString *candidate = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+            if (WitchNewsMarkdownIsValid(candidate)) markdown = candidate;
+        }
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (error || !data) {
-                if (self.cachedMarkdown) {
-                    [self renderNews];
-                } else {
-                    [self showLoadError];
-                }
+            if (markdown.length > 0) {
+                self.cachedMarkdown = [self markdownForCurrentVersion:markdown];
+                [self renderNews];
                 return;
             }
-            NSString *markdown = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-            if (markdown.length == 0) {
-                if (self.cachedMarkdown) {
-                    [self renderNews];
-                } else {
-                    [self showLoadError];
-                }
+            if (WitchNewsMarkdownIsValid(self.cachedMarkdown)) {
+                [self renderNews];
                 return;
             }
-            self.cachedMarkdown = [self markdownForCurrentVersion:markdown];
-            [self renderNews];
+            NSString *bundlePath = [NSBundle.mainBundle pathForResource:@"news" ofType:@"md"];
+            NSString *bundled = bundlePath.length > 0
+                ? [NSString stringWithContentsOfFile:bundlePath encoding:NSUTF8StringEncoding error:nil] : nil;
+            if (WitchNewsMarkdownIsValid(bundled)) {
+                self.cachedMarkdown = [self markdownForCurrentVersion:bundled];
+                [self renderNews];
+                return;
+            }
+            [self showLoadError];
         });
     }] resume];
 }
@@ -276,28 +298,17 @@ static const NSTimeInterval NewsRefreshInterval = 300.0; // 5 minutes
     return [NSString stringWithFormat:@"#%02X%02X%02X", (int)(r * 255), (int)(g * 255), (int)(b * 255)];
 }
 
-// The menu logo is fixed at build time (matches the APP_ICON asset baked
-// into the bundle): release builds use the purple pair, dev builds the dev
-// logo. No runtime switching — the old pref-driven switch referenced icon
-// names missing from Info.plist and fell back to the wrong default.
-- (NSString *)logoImageName {
-#if CONFIG_RELEASE
-    return ThemeManager.shared.isDarkMode ? @"logo-dark" : @"logo-light";
-#else
-    return @"logo-dev";
-#endif
-}
-
 - (void)logoDidChange {
-    _logoImageView.image = [UIImage imageNamed:[self logoImageName]];
+    _logoImageView.image = [LauncherLogoManager currentLogoImage];
 }
 
 - (void)updateColors {
     ThemeManager *theme = ThemeManager.shared;
     self.view.backgroundColor = theme.contentBackgroundColor;
+    _menuCard.layer.borderColor = [theme.accentColor colorWithAlphaComponent:0.45].CGColor;
     _titleLabel.textColor = theme.primaryTextColor;
     _versionLabel.textColor = theme.secondaryTextColor;
-    _logoImageView.image = [UIImage imageNamed:[self logoImageName]];
+    _logoImageView.image = [LauncherLogoManager currentLogoImage];
     _webView.scrollView.indicatorStyle = theme.isDarkMode ? UIScrollViewIndicatorStyleWhite : UIScrollViewIndicatorStyleBlack;
     [self renderNews];
 }

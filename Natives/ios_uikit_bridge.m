@@ -11,6 +11,9 @@
 #import "PLProfiles.h"
 #import "WitchPluginRuntime.h"
 #import "WitchRootHost.h"
+#import "WitchIntroViewController.h"
+#import "WitchLegalViewController.h"
+#import "WitchLaunchGateViewController.h"
 #import "MemSampler.h"
 
 #include <objc/runtime.h>
@@ -213,10 +216,37 @@ static UIViewController<WitchRootHost> *WitchRootHostForLaunch(void) {
     return (UIViewController<WitchRootHost> *)[[AmethystRootViewController alloc] init];
 }
 
+static BOOL WitchIntroShownThisProcess = NO;
+
 void launchInitialViewController(UIWindow *window) {
     UIViewController<WitchRootHost> *rootVC = WitchRootHostForLaunch();
     MainCoordinator *coordinator = [[MainCoordinator alloc] initWithRootVC:rootVC];
     rootVC.coordinator = coordinator;
+
+    BOOL showIntro = !WitchIntroShownThisProcess && [WitchIntroViewController shouldShowIntro];
+    BOOL needsLegal = [WitchLegalViewController shouldPresent];
+    if (showIntro || needsLegal) {
+        if (showIntro) WitchIntroShownThisProcess = YES;
+        WitchLaunchGateViewController *gateVC = [[WitchLaunchGateViewController alloc] initWithContentViewController:rootVC];
+        gateVC.showIntro = showIntro;
+        __weak UIWindow *weakWindow = window;
+        gateVC.onFinished = ^{
+            UIWindow *strongWindow = weakWindow;
+            if (!strongWindow) return;
+            [UIView transitionWithView:strongWindow duration:0.35
+                               options:UIViewAnimationOptionTransitionCrossDissolve
+                            animations:^{
+                strongWindow.rootViewController = rootVC;
+            } completion:^(BOOL finished) {
+                [strongWindow makeKeyAndVisible];
+            }];
+        };
+        window.rootViewController = gateVC;
+        [window makeKeyAndVisible];
+        [ThemeManager.shared applyThemeToAllWindows];
+        return;
+    }
+
     window.rootViewController = rootVC;
     [window makeKeyAndVisible];
     [ThemeManager.shared applyThemeToAllWindows];

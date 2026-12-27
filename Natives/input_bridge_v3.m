@@ -382,6 +382,27 @@ void handleFramebufferSizeJava(void* window, int w, int h) {
     }
 }
 
+/* cursorX/cursorY are physical device pixels only in grabbed (relative
+ * mouse) mode, where SurfaceViewController.sendTouchPoint feeds the raw
+ * screenScale deltas. In free-cursor mode sendTouchPoint already scales by
+ * resolutionScale, so those values are already in the game's framebuffer
+ * space (windowWidth x windowHeight) and must pass through untouched.
+ * Converting unconditionally squared the resolution factor after a
+ * video.resolution change and moved every menu cursor short of its target. */
+static void aasdl_cursorToGame(CGFloat *x, CGFloat *y) {
+    if (isGrabbing && physicalWidth > 0 && physicalHeight > 0 && windowWidth > 0 && windowHeight > 0) {
+        *x = *x * (CGFloat)windowWidth / (CGFloat)physicalWidth;
+        *y = *y * (CGFloat)windowHeight / (CGFloat)physicalHeight;
+    }
+}
+
+static void aasdl_cursorFromGame(CGFloat *x, CGFloat *y) {
+    if (isGrabbing && physicalWidth > 0 && physicalHeight > 0 && windowWidth > 0 && windowHeight > 0) {
+        *x = *x * (CGFloat)physicalWidth / (CGFloat)windowWidth;
+        *y = *y * (CGFloat)physicalHeight / (CGFloat)windowHeight;
+    }
+}
+
 void pojavPumpEvents(void* window) {
     static BOOL setInputReady = NO;
     if (window && showingWindow == 0) {
@@ -396,8 +417,11 @@ void pojavPumpEvents(void* window) {
     if((cLastX != cursorX || cLastY != cursorY) && GLFW_invoke_CursorPos) {
         cLastX = cursorX;
         cLastY = cursorY;
-        if (isUseStackQueueCall)
-            safeInvokeCursorPos(window, cursorX, cursorY);
+        if (isUseStackQueueCall) {
+            CGFloat gx = cursorX, gy = cursorY;
+            aasdl_cursorToGame(&gx, &gy);
+            safeInvokeCursorPos(window, gx, gy);
+        }
     }
     for(size_t i = 0; i < counter; i++) {
         GLFWInputEvent event = events[i];
@@ -440,22 +464,31 @@ void pojavRewindEvents() {
 JNIEXPORT void JNICALL
 Java_org_lwjgl_glfw_GLFW_nglfwGetCursorPos(JNIEnv *env, jclass clazz, jlong window, jobject xpos,
                                           jobject ypos) {
-    *(double*)(*env)->GetDirectBufferAddress(env, xpos) = cursorX;
-    *(double*)(*env)->GetDirectBufferAddress(env, ypos) = cursorY;
+    CGFloat gx = cursorX, gy = cursorY;
+    aasdl_cursorToGame(&gx, &gy);
+    *(double*)(*env)->GetDirectBufferAddress(env, xpos) = gx;
+    *(double*)(*env)->GetDirectBufferAddress(env, ypos) = gy;
 }
 
 JNIEXPORT void JNICALL
 Java_org_lwjgl_glfw_GLFW_nglfwGetCursorPosA(JNIEnv *env, jclass clazz, jlong window,
                                             jdoubleArray xpos, jdoubleArray ypos) {
-    (*env)->SetDoubleArrayRegion(env, xpos, 0,1, &cursorX);
-    (*env)->SetDoubleArrayRegion(env, ypos, 0,1, &cursorY);
+    CGFloat gx = cursorX, gy = cursorY;
+    aasdl_cursorToGame(&gx, &gy);
+    (*env)->SetDoubleArrayRegion(env, xpos, 0,1, &gx);
+    (*env)->SetDoubleArrayRegion(env, ypos, 0,1, &gy);
 }
 
 JNIEXPORT void JNICALL
 Java_org_lwjgl_glfw_GLFW_glfwSetCursorPos(JNIEnv *env, jclass clazz, jlong window, jdouble xpos,
                                           jdouble ypos) {
-    cLastX = cursorX = xpos;
-    cLastY = cursorY = ypos;
+    /* The game hands back framebuffer-space coordinates; store them as
+     * physical pixels so grab-mode deltas and the flush comparison keep
+     * working in one space. */
+    CGFloat px = (CGFloat) xpos, py = (CGFloat) ypos;
+    aasdl_cursorFromGame(&px, &py);
+    cLastX = cursorX = px;
+    cLastY = cursorY = py;
 }
 
 // Cursor type switching: called from Java when glfwSetCursor or glfwCreateStandardCursor is invoked.
@@ -540,6 +573,9 @@ const int hotbarKeys[9] = {
 };
 int guiScale = 1;
 
+/* Defined below with the options reader; used by the JNI grab-time refresh. */
+static int aasdl_calculateGuiScale(void);
+
 /* The SDL window size in points (the game is full screen, so this is also
  * the size of the view the game is rendered into). Declared here because the
  * GUI helpers below need it. */
@@ -577,49 +613,82 @@ static int aasdl_guiWidth(int framebufferWidth) {
  * look/primary gesture and the camera rotated instead of the slot changing.
  */
 int callback_SurfaceViewController_touchHotbar(CGFloat x, CGFloat y) {
-    if (isGrabbing == JNI_FALSE) {
-        return -1;
-    }
-
-    if (guiScale <= 0) return -1;
-    if (aasdl_winW <= 0 || aasdl_winH <= 0) return -1;
+    /* Throttled diagnostics: a hotbar touch that misses is the failure this
+     * hit test exists for, and without the inputs there is no way to tell a
+     * wrong guiScale from a wrong window size. One line per second at most,
+     * and only on misses, so normal play stays quiet. */
+    static double lastMissLog = 0;
 
     /* The framebuffer the game renders (and lays its HUD out) into. */
     int framebufferWidth = windowWidth > 0 ? windowWidth : (int)lroundf(physicalWidth * resolutionScale);
     int framebufferHeight = windowHeight > 0 ? windowHeight : (int)lroundf(physicalHeight * resolutionScale);
-    if (framebufferWidth <= 0 || framebufferHeight <= 0) return -1;
 
-    /* Match MC 26.3's Window.setGuiScale: guiScaled = ceil(fb / scale). Integer
-     * division truncates and shifts the whole bar left by up to 1 gui pixel
-     * (5 fb px at scale 5) when fb/scale is fractional, e.g. 2208/5 = 441.6.
-     * With the FidelityFX render scale active the game lays the HUD out for
-     * the (smaller) render target, so the same factor has to be used here. */
-    int guiWidth = aasdl_guiWidth(framebufferWidth);
-    int guiHeight = aasdl_guiWidth(framebufferHeight);
+    int slot = -1;
+    int guiWidth = 0, guiHeight = 0, barX = 0, barY = 0;
+    CGFloat guiX = 0, guiY = 0;
+    const char *why = NULL;
 
-    /* Touch position -> GUI units. */
-    CGFloat guiX = x * ((CGFloat)framebufferWidth / ((CGFloat)guiScale * (CGFloat)aasdl_winW));
-    CGFloat guiY = y * ((CGFloat)framebufferHeight / ((CGFloat)guiScale * (CGFloat)aasdl_winH));
+    if (isGrabbing == JNI_FALSE) {
+        why = "not-grabbing";
+    } else if (guiScale <= 0) {
+        why = "no-gui-scale";
+    } else if (aasdl_winW <= 0 || aasdl_winH <= 0) {
+        why = "no-window-size";
+    } else if (framebufferWidth <= 0 || framebufferHeight <= 0) {
+        why = "no-framebuffer";
+    } else {
+        /* Match MC 26.3's Window.setGuiScale: guiScaled = ceil(fb / scale).
+         * Integer division truncates and shifts the whole bar left by up to
+         * 1 gui pixel (5 fb px at scale 5) when fb/scale is fractional,
+         * e.g. 2208/5 = 441.6. */
+        guiWidth = aasdl_guiWidth(framebufferWidth);
+        guiHeight = aasdl_guiWidth(framebufferHeight);
 
-    /* Vanilla's integer GUI coordinates: the hotbar starts at guiWidth / 2 -
-     * 91 and sits on the bottom edge. */
-    int barX = guiWidth / 2 - 91;
-    int barY = guiHeight - 22;
-    if (guiY < barY) return -1;
-    if (guiX < barX || guiX >= barX + 182) return -1;
+        /* Touch position -> GUI units. */
+        guiX = x * ((CGFloat)framebufferWidth / ((CGFloat)guiScale * (CGFloat)aasdl_winW));
+        guiY = y * ((CGFloat)framebufferHeight / ((CGFloat)guiScale * (CGFloat)aasdl_winH));
 
-    /* The vanilla hotbar is 182x22 logical pixels with nine 20px slots and a
-     * 1px border. Mapping 182/9 shifts the right-hand slots; use the real
-     * 20px pitch and clamp the border pixels. */
-    int index = (int)floorf((guiX - barX - 1) / 20.0f);
-    if (index < 0) index = 0;
-    if (index > 8) index = 8;
-    int slot = hotbarKeys[index];
+        /* Vanilla's integer GUI coordinates: the hotbar starts at
+         * guiWidth / 2 - 91 and sits on the bottom edge. */
+        barX = guiWidth / 2 - 91;
+        barY = guiHeight - 22;
+        if (guiY < barY) {
+            why = "above";
+        } else if (guiX < barX || guiX >= barX + 182) {
+            why = "x-outside";
+        } else {
+            /* The vanilla hotbar is 182x22 logical pixels with nine 20px
+             * slots and a 1px border. Mapping 182/9 shifts the right-hand
+             * slots; use the real 20px pitch and clamp the border pixels. */
+            int index = (int)floorf((guiX - barX - 1) / 20.0f);
+            if (index < 0) index = 0;
+            if (index > 8) index = 8;
+            slot = hotbarKeys[index];
+        }
+    }
+
+    if (why) {
+        double now = CACurrentMediaTime();
+        if (now - lastMissLog >= 1.0) {
+            lastMissLog = now;
+            NSLog(@"[Hotbar] miss(%s) x=%.1f y=%.1f win=%dx%d fb=%dx%d guiScale=%d gui=(%.1f,%.1f) bar=(%d,%d)+182x22 grabbing=%d",
+                  why, x, y, aasdl_winW, aasdl_winH, framebufferWidth, framebufferHeight,
+                  guiScale, guiX, guiY, barX, barY, isGrabbing);
+        }
+    }
     return slot;
 }
 
 JNIEXPORT void JNICALL Java_net_kdt_pojavlaunch_uikit_UIKit_updateMCGuiScale(JNIEnv* env, jclass clazz, jint scale) {
-    guiScale = scale;
+    /* The Java caller derives this from the launch-time glfw.windowSize
+     * property and does not apply the forceUnicodeFont bump, so its value is
+     * stale after a resolution change and wrong with the unicode font. The
+     * native side has the live framebuffer size and reads options.txt, so
+     * recompute there (on the main thread, where the hit test reads it). */
+    (void) scale;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        guiScale = aasdl_calculateGuiScale();
+    });
 }
 
 JNIEXPORT jstring JNICALL Java_org_lwjgl_glfw_CallbackBridge_nativeClipboard(JNIEnv* env, jclass clazz, jint action, jstring copySrc) {
@@ -722,6 +791,20 @@ typedef struct {
     const char *text;    /* UTF-8 */
 } AASDL_TextInputEvent;
 
+/* SDL3 window event (SDL_events.h: struct SDL_WindowEvent). data1/data2 are
+ * pushed as the framebuffer size - the space Minecraft's Window.getScreenWidth
+ * lives in (see aasdl_coords), mirroring how nativeSendScreenSize passes the
+ * framebuffer size to both GLFW callbacks. */
+typedef struct {
+    uint32_t type;       /* SDL_EVENT_WINDOW_RESIZED = 0x206,
+                          * SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED = 0x207 */
+    uint32_t reserved;
+    uint64_t timestamp;
+    uint32_t windowID;
+    int32_t data1;
+    int32_t data2;
+} AASDL_WindowEvent;
+
 /* SDL3 touch finger events. TouchController 0.3.1-alpha13+ drives its iOS
  * input through SdlPlatform, which only consumes SDL_EVENT_FINGER_* events;
  * the launcher's UIKit layers intercept all touches, so we mirror them here
@@ -758,23 +841,36 @@ static uint32_t aasdl_buttons;
  * mutates it concurrently. */
 static uint32_t aasdl_winID;
 
-static int aasdl_guiScaleFromOptions(void) {
+/* Options that decide the game's GUI scale. The launcher has to reproduce
+ * Window.calculateScale() exactly: the hotbar hit test lays the bar out in
+ * the same GUI units the game uses, so one step of difference shifts it by
+ * half a screen. */
+typedef struct {
+    int requested;      /* guiScale option (0 = automatic) */
+    BOOL forceUnicode;  /* forceUnicodeFont option (bumps odd scales) */
+    BOOL valid;         /* options.txt was readable */
+} AASDLOptionsGui;
+
+static AASDLOptionsGui aasdl_readOptionsGui(void) {
+    AASDLOptionsGui result = { 0, NO, NO };
     const char *gameDir = getenv("POJAV_GAME_DIR_PROFILE");
     if (!gameDir || !*gameDir) gameDir = getenv("POJAV_GAME_DIR");
-    if (!gameDir || !*gameDir) return 0;
+    if (!gameDir || !*gameDir) return result;
     NSString *path = [@(gameDir) stringByAppendingPathComponent:@"options.txt"];
     NSString *contents = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
-    if (!contents) return 0;
+    if (!contents) return result;
+    result.valid = YES;
     for (NSString *line in [contents componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
         if ([line hasPrefix:@"guiScale:"]) {
-            return [line substringFromIndex:9].intValue;
+            result.requested = [line substringFromIndex:9].intValue;
+        } else if ([line hasPrefix:@"forceUnicodeFont:"]) {
+            result.forceUnicode = [line substringFromIndex:17].boolValue;
         }
     }
-    return 0;
+    return result;
 }
 
-static int aasdl_calculateGuiScale(void) {
-    int requested = aasdl_guiScaleFromOptions();
+static int aasdl_guiScaleForOptions(AASDLOptionsGui options) {
     /* windowWidth/Height are the game framebuffer dimensions. aasdl_winW/H
      * are SDL window points (736x414 on an iPhone 8 Plus) and produce a bogus
      * scale of 1; use the physical surface size while the game is still
@@ -783,11 +879,20 @@ static int aasdl_calculateGuiScale(void) {
     int h = windowHeight > 0 ? windowHeight : (int)lroundf(physicalHeight * resolutionScale);
     if (w <= 0 || h <= 0) return guiScale > 0 ? guiScale : 1;
     int scale = 1;
-    while (scale != requested && scale < w && scale < h &&
+    while (scale != options.requested && scale < w && scale < h &&
            w / (scale + 1) >= 320 && h / (scale + 1) >= 240) {
         scale++;
     }
+    /* Vanilla Window.calculateScale(): an odd scale with the unicode font
+     * forced is bumped to the next even one, and the option caps at 12. */
+    if (options.forceUnicode && (scale % 2) != 0) scale++;
+    if (scale < 1) scale = 1;
+    if (scale > 12) scale = 12;
     return scale;
+}
+
+static int aasdl_calculateGuiScale(void) {
+    return aasdl_guiScaleForOptions(aasdl_readOptionsGui());
 }
 
 // SDL3 cursor hook: track cursor shape from SDL_CreateSystemCursor
@@ -1025,6 +1130,11 @@ static void aasdl_perfProbeMaybeStart(void) {
 }
 
 void AASDL_NoteWindow(uint32_t windowID, int w, int h) {
+    /* A live window never has a zero-sized view; a 0x0 layout report is a
+     * transient state (view not attached/laid out yet) and must not wipe the
+     * metrics the hotbar hit test needs. windowID == 0 is the real "window
+     * gone" signal and still clears below. */
+    if (windowID != 0 && (w <= 0 || h <= 0)) return;
     uint32_t previousWindowID = aasdl_winID;
     BOOL wasUp = aasdl_winID != 0;
     BOOL isUp = windowID != 0;
@@ -1047,6 +1157,19 @@ void AASDL_NoteWindow(uint32_t windowID, int w, int h) {
             NSLog(@"[SDLInject] SDL session input ready (no GLFW callbacks)");
         }
         aasdl_perfProbeMaybeStart();
+        /* Register after SDL's own lifecycle observer (installed by
+         * SDL_CreateWindow before the window is shown) so the resume repair
+         * runs once SDL has restored focus and relative mouse mode. */
+        static dispatch_once_t resumeRepairOnce;
+        dispatch_once(&resumeRepairOnce, ^{
+            [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidBecomeActiveNotification
+                                                            object:nil
+                                                             queue:nil
+                                                        usingBlock:^(NSNotification *note) {
+                (void)note;
+                CallbackBridge_repairGameInputAfterForeground();
+            }];
+        });
     } else if (!isUp && wasUp) {
         NSLog(@"[SDLInject] SDL window gone: previous=%u", previousWindowID);
     } else if (isUp) {
@@ -1057,6 +1180,27 @@ void AASDL_NoteWindow(uint32_t windowID, int w, int h) {
     NSLog(@"[SDLInject] SDL window metrics: sdl=%dx%d physical=%dx%d window=%dx%d guiScale=%d res=%.2f",
           aasdl_winW, aasdl_winH, physicalWidth, physicalHeight, windowWidth, windowHeight,
           guiScale, resolutionScale);
+}
+
+/*
+ * Called by the launcher (SurfaceViewController.updateSavedResolution) with the
+ * game surface size in points, the coordinate space the touch gestures report.
+ *
+ * AASDL_NoteWindow only runs for SDL3 sessions (MC 26.x / RenderPearl). GLFW
+ * sessions never create an SDL window, so aasdl_winW/H stayed 0 and
+ * callback_SurfaceViewController_touchHotbar bailed out for every touch: the
+ * hotbar could not be tapped or dragged, and the touch fell through to the
+ * look gesture so dragging on the hotbar rotated the camera. Publishing the
+ * surface size here makes the hit test work for both backends.
+ */
+void AASDL_NoteViewSize(int w, int h) {
+    if (w <= 0 || h <= 0) return;
+    int previousW = aasdl_winW, previousH = aasdl_winH;
+    aasdl_winW = w;
+    aasdl_winH = h;
+    if (w != previousW || h != previousH) {
+        NSLog(@"[Hotbar] view size=%dx%d previous=%dx%d", w, h, previousW, previousH);
+    }
 }
 
 /*
@@ -1113,25 +1257,42 @@ void AASDL_NoteGrab(bool grabbed) {
     isGrabbing = grabbed ? JNI_TRUE : JNI_FALSE;
     NSLog(@"[InputDiag] grab=%d winID=%u", grabbed, aasdl_winID);
     dispatch_async(dispatch_get_main_queue(), ^{
+        /* Returning to gameplay is exactly when the user may have just
+         * changed the GUI scale in the options: the launcher's copy is only
+         * refreshed on a window resize, so re-read it here like the GLFW
+         * path does when the cursor is disabled. Otherwise the hotbar hit
+         * test keeps using the old scale and misses the real bar. Only
+         * apply a successful read: a transient failure must not replace the
+         * game's explicit scale with the automatic one. */
+        if (grabbed) {
+            AASDLOptionsGui options = aasdl_readOptionsGui();
+            if (options.valid) guiScale = aasdl_guiScaleForOptions(options);
+        }
         SurfaceViewController *vc = ((SurfaceViewController *)UIWindow.mainWindow.rootViewController);
         [vc updateGrabState];
     });
 }
 
-/* Map the launcher's cursor coordinates to the game's mouse space. Pass
- * framebuffer-pixel coordinates straight through: Minecraft 26.3 scales mouse
- * positions by Window.getScreenWidth(), which the launcher forces to the
- * framebuffer size (MCOptionUtils sets overrideWidth/Height = the screensize
- * -D property = 2208x1242; the in-game F3 "Window: 2208x1242 (3x pixel
- * density)" line proves it: getScreenWidth()=2208 while
- * pixelDensity=pixels/SDL_GetWindowSize=2208/736=3.0). An earlier commit
- * divided these to SDL window points (736x414), which made every GUI cursor,
- * hover and menu click land at 1/3 of the intended position — menus looked
- * dead to taps while drag-motion and keyboard still worked. Relative deltas
- * (xrel/yrel) are kept in framebuffer pixels in aasdl_pushMouseMotion. */
+/* Map the launcher's cursor coordinates to the game's mouse space. The game
+ * lives in the framebuffer (windowWidth x windowHeight): Minecraft's
+ * Window.getScreenWidth() / SDL_GetWindowSizeInPixels report that size, and
+ * every injected event carries coordinates in it.
+ *
+ * SurfaceViewController.sendTouchPoint already delivers framebuffer pixels
+ * while the cursor is free (it multiplies the touch point by
+ * screenScale * resolutionScale), so those pass through untouched. Only the
+ * grabbed (relative mouse) path stays in physical device pixels; scale that
+ * one down so the absolute x/y kept alongside the deltas cannot exceed the
+ * framebuffer and clamp to the wrong edge. Scaling unconditionally would
+ * square the resolution factor and land every menu click short whenever
+ * video.resolution != 100%. */
 static BOOL aasdl_coords(CGFloat x, CGFloat y, float *outX, float *outY) {
     if (windowWidth <= 0 || windowHeight <= 0 || aasdl_winW <= 0 || aasdl_winH <= 0) {
         return NO;
+    }
+    if (isGrabbing && physicalWidth > 0 && physicalHeight > 0) {
+        x *= (CGFloat)windowWidth / (CGFloat)physicalWidth;
+        y *= (CGFloat)windowHeight / (CGFloat)physicalHeight;
     }
     *outX = (float) x;
     *outY = (float) y;
@@ -1219,6 +1380,60 @@ static void aasdl_pushKey(uint32_t scancode, uint32_t keycode, bool down, uint32
     aasdl_PushEvent(&ev);
 }
 
+/* SDL_PushEvent only queues the event; it does not touch the keyboard state
+ * SDL_GetKeyboardState()/SDL_GetModState() return. Minecraft 26.x (SDL3)
+ * polls those for GUI modifier state, so Shift-click in the inventory and
+ * every other screen read a stale "Shift is up" and never engage, while
+ * movement/sneak keep working through the event-driven KeyMapping path.
+ * Mirror the state update SDL's own SDL_SendKeyboardKey() would perform. */
+static const bool *(*aasdl_GetKeyboardState)(int *numkeys);
+static uint32_t (*aasdl_GetModState)(void);
+static void (*aasdl_SetModState)(uint32_t modstate);
+static uint32_t aasdl_sdl_modstate;
+static BOOL aasdl_sdl_modstate_ready;
+
+static void aasdl_syncKeyboardState(uint32_t scancode, bool down) {
+    if (!aasdl_GetKeyboardState) {
+        aasdl_GetKeyboardState = (const bool *(*)(int *))dlsym(RTLD_DEFAULT, "SDL_GetKeyboardState");
+        aasdl_GetModState = (uint32_t (*)(void))dlsym(RTLD_DEFAULT, "SDL_GetModState");
+        aasdl_SetModState = (void (*)(uint32_t))dlsym(RTLD_DEFAULT, "SDL_SetModState");
+    }
+    if (aasdl_GetKeyboardState && scancode < 512) {
+        const bool *state = aasdl_GetKeyboardState(NULL);
+        if (state) ((bool *)state)[scancode] = down;
+    }
+    if (!aasdl_SetModState) return;
+    if (!aasdl_sdl_modstate_ready) {
+        aasdl_sdl_modstate = aasdl_GetModState ? aasdl_GetModState() : 0;
+        aasdl_sdl_modstate_ready = YES;
+    }
+    uint32_t bit = 0;
+    BOOL lock = NO;
+    switch (scancode) {
+        case 225: bit = 0x0001; break; /* LSHIFT */
+        case 229: bit = 0x0002; break; /* RSHIFT */
+        case 224: bit = 0x0040; break; /* LCTRL */
+        case 228: bit = 0x0080; break; /* RCTRL */
+        case 226: bit = 0x0100; break; /* LALT */
+        case 230: bit = 0x0200; break; /* RALT */
+        case 227: bit = 0x0400; break; /* LGUI */
+        case 231: bit = 0x0800; break; /* RGUI */
+        case 57:  bit = 0x2000; lock = YES; break; /* CAPS */
+        case 83:  bit = 0x1000; lock = YES; break; /* NUM */
+        case 71:  bit = 0x8000; lock = YES; break; /* SCROLL */
+    }
+    if (bit) {
+        if (lock) {
+            if (down) aasdl_sdl_modstate ^= bit;
+        } else if (down) {
+            aasdl_sdl_modstate |= bit;
+        } else {
+            aasdl_sdl_modstate &= ~bit;
+        }
+        aasdl_SetModState(aasdl_sdl_modstate);
+    }
+}
+
 static void aasdl_pushTextInput(uint32_t codepoint) {
     AASDL_Event ev;
     memset(&ev, 0, sizeof(ev));
@@ -1267,8 +1482,13 @@ static void aasdl_pushFinger(uint32_t type, CGFloat x, CGFloat y) {
     f->type = type;
     f->touchID = 1;
     f->fingerID = 1;
-    if (windowWidth > 0) f->x = (float) x / (float) windowWidth;
-    if (windowHeight > 0) f->y = (float) y / (float) windowHeight;
+    /* x/y arrive in the same framebuffer-pixel space as the injected mouse
+     * events (sendTouchPoint pre-scales by resolutionScale while the cursor
+     * is free), so normalize by windowWidth/Height. Using the physical size
+     * here shrank every touch by the resolution factor whenever
+     * video.resolution != 100%. */
+    if (windowWidth > 0) f->x = (float) (x / (CGFloat) windowWidth);
+    if (windowHeight > 0) f->y = (float) (y / (CGFloat) windowHeight);
     f->pressure = 1.0f;
     f->windowID = aasdl_windowID();
     aasdl_PushEvent(&ev);
@@ -1448,7 +1668,9 @@ void CallbackBridge_nativeSendCursorPos(char event, CGFloat x, CGFloat y) {
 
     if (GLFW_invoke_CursorPos) {
         if (isInputReady && !isUseStackQueueCall) {
-            safeInvokeCursorPos((void*) showingWindow, (double) cursorX, (double) cursorY);
+            CGFloat gx = cursorX, gy = cursorY;
+            aasdl_cursorToGame(&gx, &gy);
+            safeInvokeCursorPos((void*) showingWindow, (double) gx, (double) gy);
         }
     } else if (aasdl_available()) {
         float mx, my;
@@ -1487,16 +1709,23 @@ void CallbackBridge_nativeSendCursorPos(char event, CGFloat x, CGFloat y) {
 
 char getKeyModifiers(int key, int action) {
     static char currMods;
-    char mod;
+    char mod = 0;
     switch (key) {
         case GLFW_KEY_LEFT_SHIFT:
+        case GLFW_KEY_RIGHT_SHIFT:
             mod = GLFW_MOD_SHIFT;
             break;
         case GLFW_KEY_LEFT_CONTROL:
+        case GLFW_KEY_RIGHT_CONTROL:
             mod = GLFW_MOD_CONTROL;
             break;
         case GLFW_KEY_LEFT_ALT:
+        case GLFW_KEY_RIGHT_ALT:
             mod = GLFW_MOD_ALT;
+            break;
+        case GLFW_KEY_LEFT_SUPER:
+        case GLFW_KEY_RIGHT_SUPER:
+            mod = GLFW_MOD_SUPER;
             break;
         case GLFW_KEY_CAPS_LOCK:
             mod = GLFW_MOD_CAPS_LOCK;
@@ -1519,8 +1748,18 @@ void CallbackBridge_nativeSendKey(int key, int scancode, int action, int mods) {
     if (GLFW_invoke_Key) {
         if (isInputReady) {
             keyDownBuffer[MAX(0, key-31)]=(jbyte)action;
+            /* Keep the tracked modifier state current even when UIKit already
+             * supplied mods: hardware-keyboard key events carry
+             * UIKey.modifierFlags, and the old `if (mods == 0)` guard meant
+             * pressing Shift on a real keyboard never updated currMods.
+             * Mouse events are injected with mods=0 and read currMods, and
+             * Minecraft 1.21.9+ takes the modifiers from the click event
+             * instead of polling glfwGetKey, so Shift-click broke on 1.21.11
+             * while 1.21.4 and the SDL3 path (which syncs state separately)
+             * kept working. */
+            char trackedMods = getKeyModifiers(key, action);
             if (mods == 0) {
-                mods = getKeyModifiers(key, action);
+                mods = trackedMods;
             }
 
             if (isUseStackQueueCall) {
@@ -1543,6 +1782,7 @@ void CallbackBridge_nativeSendKey(int key, int scancode, int action, int mods) {
                 mods = getKeyModifiers(key, action);
             }
             aasdl_pushKey(sdlScan, sdlKey, action != 0, aasdl_mapMods(mods));
+            aasdl_syncKeyboardState(sdlScan, action != 0);
         }
     }
 }
@@ -1605,6 +1845,29 @@ __attribute__((used)) void AASDL_GetFramebufferSize(int *w, int *h) {
     if (h) *h = windowHeight;
 }
 
+static int aasdl_lastSdlW = -1, aasdl_lastSdlH = -1;
+
+static void aasdl_pushSdlWindowResize(int width, int height) {
+    AASDL_Event ev;
+    AASDL_WindowEvent *we;
+    memset(&ev, 0, sizeof(ev));
+    we = (AASDL_WindowEvent *) ev.raw;
+    we->type = 0x206; /* SDL_EVENT_WINDOW_RESIZED */
+    we->windowID = aasdl_winID;
+    we->data1 = width;
+    we->data2 = height;
+    aasdl_PushEvent(&ev);
+    memset(&ev, 0, sizeof(ev));
+    we = (AASDL_WindowEvent *) ev.raw;
+    we->type = 0x207; /* SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED */
+    we->windowID = aasdl_winID;
+    we->data1 = width;
+    we->data2 = height;
+    aasdl_PushEvent(&ev);
+    NSLog(@"[Input] pushed SDL window resize %dx%d (win=%u)",
+          width, height, aasdl_winID);
+}
+
 void CallbackBridge_nativeSendScreenSize(int width, int height) {
     windowWidth = width;
     windowHeight = height;
@@ -1628,7 +1891,22 @@ void CallbackBridge_nativeSendScreenSize(int width, int height) {
             }
         }
     }
-    
+
+    /* SDL3 sessions (Minecraft 26.x) never register the GLFW callbacks above:
+     * without a resize event the game keeps the launch-time screen size
+     * (overrideWidth/Height) while the launcher already moved to the new
+     * framebuffer - mouse scaling, GUI layout and the launcher's own hit
+     * tests then disagree and clicks land at the wrong place after a
+     * video.resolution change. Push the window events a real size change
+     * would deliver. Guarded so a repeated updateSavedResolution with the
+     * same size does not spam the queue. */
+    if (aasdl_available() && aasdl_winID != 0 &&
+        (width != aasdl_lastSdlW || height != aasdl_lastSdlH)) {
+        aasdl_lastSdlW = width;
+        aasdl_lastSdlH = height;
+        aasdl_pushSdlWindowResize(width, height);
+    }
+
     // return (isInputReady && (GLFW_invoke_FramebufferSize || GLFW_invoke_WindowSize));
 }
 
@@ -1663,6 +1941,53 @@ void CallbackBridge_nativeSetWindowFocused(BOOL focused, BOOL iconified) {
     void *window = (void *)showingWindow;
     safeInvokeWindowFocus(window, focused ? 1 : 0);
     safeInvokeWindowIconify(window, iconified ? 1 : 0);
+}
+
+/* Called on app activation, after SDL's own lifecycle handler restored
+ * keyboard focus and relative mode. Two things are left behind by the
+ * background transition in SDL3 sessions (MC 26.x / RenderPearl):
+ *  - SDL's cursor stays at the framebuffer edge from relative-mode gameplay:
+ *    the release warp that recentres it is skipped while the window is
+ *    MINIMIZED, so Minecraft's resyncMousePosition() (SDL_GetMouseState) and
+ *    the GUI cursor keep the clamped edge (bottom-right) and every click
+ *    lands there.
+ *  - The framebuffer size push is one-shot (aasdl_lastSdlW/H), so if the SDL
+ *    window's logical size was left in points (layout RESIZED in point space
+ *    or a restore path), Minecraft's Window.width/height stay point-sized
+ *    while pointer coordinates arrive in framebuffer pixels, scaling every
+ *    GUI coordinate off by the pixel density.
+ * Recentre SDL's cursor, keep the launcher cursor in the same space, and
+ * force our framebuffer size (RESIZED + PIXEL_SIZE_CHANGED) through. */
+void CallbackBridge_repairGameInputAfterForeground(void) {
+    if (!aasdl_available() || aasdl_winID == 0) return;
+    if (windowWidth <= 0 || windowHeight <= 0) return;
+    void *win = aasdl_sdlWindow();
+    if (!win) return;
+
+    static void (*warpMouseInWindow)(void *, float, float);
+    if (!warpMouseInWindow) {
+        warpMouseInWindow = (void (*)(void *, float, float)) dlsym(RTLD_DEFAULT, "SDL_WarpMouseInWindow");
+    }
+    const double centerX = windowWidth * 0.5;
+    const double centerY = windowHeight * 0.5;
+    if (warpMouseInWindow) {
+        warpMouseInWindow(win, (float)centerX, (float)centerY);
+    }
+    if (isGrabbing && physicalWidth > 0 && physicalHeight > 0) {
+        cursorX = physicalWidth * 0.5;
+        cursorY = physicalHeight * 0.5;
+        cLastX = cursorX;
+        cLastY = cursorY;
+    } else {
+        cursorX = centerX;
+        cursorY = centerY;
+    }
+
+    aasdl_lastSdlW = -1;
+    aasdl_lastSdlH = -1;
+    CallbackBridge_nativeSendScreenSize(windowWidth, windowHeight);
+    NSLog(@"[InputDiag] resume repair win=%u window=%dx%d grabbing=%d cursor=(%.1f,%.1f)",
+          aasdl_winID, windowWidth, windowHeight, isGrabbing, cursorX, cursorY);
 }
 
 /* WITCH_PERF=1 opt-in probe: every 10 s it prints one [PerfProbe] line with

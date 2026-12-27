@@ -22,60 +22,48 @@
 #include "ctxbridges/osmesa_internal.h"
 #include "ctxbridges/mesa_egl_bridge.h"
 #include "ctxbridges/tglmt_bridge.h"
+#include "ctxbridges/gl4metal_bridge.h"
 #include "utils.h"
 #include "ZinkConfig.h"
 #include "MobileGLConfig.h"
 #include "TGLMTConfig.h"
+#include "GL4MetalConfig.h"
 #include "PLProfiles.h"
+#include "frame_timing.h"
 
 void aasdl_setMainReady(NSString *nativesDir);
 
-int clientAPI;
+// GLFW leaves this at GLFW_NO_API until glfwInit()/glfwWindowHint() runs.
+// SDL3 games (Minecraft 26.3+) create their GL context without ever touching
+// the GLFW shim, so a zero-initialized value there means "unset", not "Vulkan".
+// Treat it as OpenGL, otherwise SDL_GL_CreateContext() hands back the
+// CAMetalLayer and GL.createCapabilities() fails with "no OpenGL context
+// current". The GLFW path still overrides it through pojavInit/the hints.
+int clientAPI = GLFW_OPENGL_API;
 __thread basic_render_window_t* currentBundle;
 
-// FPS is counted only at the final presentation layer, never at the
-// render-side swap. Metal-backed backends (MobileGlues/TGLES, ANGLE-Metal,
-// TGLMT) present through -[CAMetalLayer nextDrawable], so the swizzle below
-// sees exactly one call per displayed frame. Zink/Mesa is the exception: its
-// Vulkan commands still reach Metal via MoltenVK/KosmicKrisp, but the finished
-// frame is read back and handed to Core Animation through CALayer.contents
-// (GameSurfaceView uses a plain CALayer, there is no drawable). Its final
-// presentation is that contents assignment, counted by
-// pojavNoteFinalPresent(). The old render-side counters (pojavSwapBuffers
-// swaps, mobileglues_swap_count dlsym) remain removed.
+// FPS is counted by the renderer itself, once per finished render frame:
+//   * gl_bridge (TGLES/ANGLE/GL4ES/MobileGL/MobileGlues): start of
+//     gl_swap_buffers(), i.e. the moment the game hands the frame over;
+//   * tglmt_bridge: tglmt_swap_buffers();
+//   * osm_bridge / mesa_egl_bridge (Zink/Mesa): right after glFinish() and the
+//     readback copy, before the CALayer.contents hand-off, so the count is the
+//     real readback rate, not the rate Core Animation happens to consume it at;
+//   * MoltenVK (native Vulkan): mvkSetPresentCallback() hooked into
+//     vkQueuePresentKHR - the exact call that reaches the screen.
+// The only CAMetalLayer method ever swizzled is nextDrawable, and only for the
+// Metal mod renderer, which presents through no launcher-owned path at all.
+// Measuring never paces, blocks or otherwise alters rendering.
 #include <dlfcn.h>
 #include <stdatomic.h>
-#import <objc/runtime.h>
 #import <QuartzCore/QuartzCore.h>
+#import <objc/runtime.h>
 
-static atomic_uint_fast64_t widgetMetalFrameCount;
-static atomic_uint_fast64_t widgetFinalPresentFrameCount;
+static atomic_uint_fast64_t widgetRenderFrameCount;
 
-void pojavNoteFinalPresent(void) {
-    atomic_fetch_add_explicit(&widgetFinalPresentFrameCount, 1, memory_order_relaxed);
-}
-
-static BOOL widgetUsesFinalPresentCounter(void) {
-    const char *renderer = getenv("AMETHYST_RENDERER");
-    return renderer != NULL && strncmp(renderer, "libOSMesa", 9) == 0;
-}
-
-// Installed at image load, before any window exists.
-static id (*widgetOriginalNextDrawable)(id, SEL);
-
-static id widgetCountedNextDrawable(id self, SEL _cmd) {
-    atomic_fetch_add_explicit(&widgetMetalFrameCount, 1, memory_order_relaxed);
-    return widgetOriginalNextDrawable(self, _cmd);
-}
-
-__attribute__((constructor)) static void installMetalFrameCounter(void) {
-    Method nextDrawable = class_getInstanceMethod(CAMetalLayer.class, @selector(nextDrawable));
-    if (nextDrawable == NULL) {
-        NSLog(@"[WidgetFPS] CAMetalLayer nextDrawable missing, Metal frame counting disabled");
-        return;
-    }
-    widgetOriginalNextDrawable = (id (*)(id, SEL))method_getImplementation(nextDrawable);
-    method_setImplementation(nextDrawable, (IMP)widgetCountedNextDrawable);
+void pojavNoteRenderFrame(void) {
+    atomic_fetch_add_explicit(&widgetRenderFrameCount, 1, memory_order_relaxed);
+    tm_frame_timing_note_frame();
 }
 
 static void* egl_checked_dlopen(NSString *path, const char *label) {
@@ -104,6 +92,87 @@ static NSString* getMoltenVKDylibPath(void) {
         NSLog(@"[EGLBridge] libMoltenVK12.dylib not shipped, falling back to libMoltenVK.dylib");
     }
     return [frameworks stringByAppendingPathComponent:@"libMoltenVK.dylib"];
+}
+
+// ── Frame-count hooks for renderers that bypass pojavInitOpenGL() ──────────
+// The launch splash (and the FPS widget / hang watchdog) wait on
+// pojavSwapCount(). Every EGL bridge increments it from its swap path, but two
+// renderers never reach those paths:
+//   * native Vulkan / MoltenVK: the window is created with GLFW_NO_API, so
+//     pojavCreateContext() returns the CAMetalLayer before pojavInitOpenGL()
+//     runs and the mvkSetPresentCallback() registration never happened — the
+//     splash stayed up over a perfectly rendered game;
+//   * the Metal renderer: a mod owns SDL + the CAMetalLayer and presents
+//     drawables directly, so no launcher bridge ever sees a frame.
+// Install the matching hook once, before JLI_Launch, from JavaLauncher.
+static BOOL gMoltenVKPresentCounterInstalled;
+static BOOL gMetalDrawableCounterInstalled;
+
+void PLInstallMoltenVKPresentCounter(void) {
+    if (gMoltenVKPresentCounterInstalled) return;
+    NSString *mvkPath = getMoltenVKDylibPath();
+    void *mvk = dlopen(mvkPath.UTF8String, RTLD_LAZY | RTLD_GLOBAL);
+    if (!mvk) {
+        NSLog(@"[EGLBridge] dlopen %@ failed: %s", mvkPath.lastPathComponent, dlerror());
+        return;
+    }
+    void (*setPresentCallback)(void (*)(void)) =
+        (void (*)(void (*)(void)))dlsym(mvk, "mvkSetPresentCallback");
+    if (!setPresentCallback) {
+        NSLog(@"[EGLBridge] libMoltenVK has no mvkSetPresentCallback "
+              @"(rebuild with `make dep_mvk`); Vulkan FPS will read 0");
+        return;
+    }
+    setPresentCallback(pojavNoteRenderFrame);
+    gMoltenVKPresentCounterInstalled = YES;
+    NSLog(@"[EGLBridge] MoltenVK present counter installed");
+}
+
+static id (*gOriginalNextDrawable)(id, SEL);
+
+static id PLCountedNextDrawable(id self, SEL _cmd) {
+    // Every presented frame starts by acquiring a drawable; that is the only
+    // signal the launcher gets from a Metal mod, and nextDrawable returns nil
+    // (uncapped present) rather than blocking when the panel is saturated.
+    pojavNoteRenderFrame();
+    return gOriginalNextDrawable(self, _cmd);
+}
+
+static void PLInstallMetalDrawableCounter(void) {
+    if (gMetalDrawableCounterInstalled) return;
+    gMetalDrawableCounterInstalled = YES;
+    Method nextDrawable = class_getInstanceMethod(CAMetalLayer.class, @selector(nextDrawable));
+    if (nextDrawable == NULL) {
+        NSLog(@"[EGLBridge] CAMetalLayer nextDrawable missing, Metal frame counting disabled");
+        return;
+    }
+    gOriginalNextDrawable = (id (*)(id, SEL))method_getImplementation(nextDrawable);
+    method_setImplementation(nextDrawable, (IMP)PLCountedNextDrawable);
+    NSLog(@"[EGLBridge] Metal drawable frame counter installed");
+}
+
+// Called from JavaLauncher before JLI_Launch, after the renderer fallback has
+// been resolved and AMETHYST_RENDERER is final.
+static BOOL PLRendererIsMetalMod(void) {
+    const char *rendererC = getenv("AMETHYST_RENDERER");
+    NSString *renderer = rendererC ? @(rendererC) : nil;
+    return [renderer isEqualToString:@ RENDERER_NAME_METAL] ||
+           [renderer isEqualToString:@ RENDERER_NAME_METAL_MACOS];
+}
+
+void PLInstallFrameCountHooks(void) {
+    if (PLRendererIsMetalMod()) {
+        PLInstallMetalDrawableCounter();
+        return;
+    }
+    const char *rendererC = getenv("AMETHYST_RENDERER");
+    NSString *renderer = rendererC ? @(rendererC) : nil;
+    id forcing = getPrefObject(@"video.graphics_backend_forcing");
+    BOOL forcedVulkan = [forcing isKindOfClass:NSString.class] &&
+                        [forcing isEqualToString:@"vulkan"];
+    if ([renderer isEqualToString:@ RENDERER_NAME_MOLTENVK] || forcedVulkan) {
+        PLInstallMoltenVKPresentCounter();
+    }
 }
 
 // Vulkan loader selector: libvulkan.1.dylib is the thin re-export of the
@@ -295,18 +364,75 @@ void PLPreloadMobileGluesBackend(void) {
     }
 }
 
-uint64_t pojavSwapCount(void) {
-    if (widgetUsesFinalPresentCounter()) {
-        return atomic_load_explicit(&widgetFinalPresentFrameCount, memory_order_relaxed);
+// Read the "ANGLE Backend" setting (video.angle_backend): "metal" (default)
+// or "vulkan". Used by the TinyANGLE (MTL_ANGLE) renderer and the GL4ES
+// renderer so both share one switch.
+NSString* PLAngleBackend(void) {
+    id pref = getPrefObject(@"video.angle_backend");
+    NSString *backend = (pref && [pref isKindOfClass:NSString.class])
+        ? (NSString *)pref : @"metal";
+    return [backend isEqualToString:@"vulkan"] ? backend : @"metal";
+}
+
+// Pre-load TinyANGLE's ANGLE backend according to the "ANGLE Backend"
+// setting. Runs before JLI_Launch because MC 26.2 dlopens libtinygl4angle
+// (or its Metal variant) during JVM startup, before any GLFW hook —
+// libtinygl4angle_metal links the Metal pair, and the canonical libGLESv2
+// image dlopens only the Vulkan pair, so the backend must be in the global
+// scope before either is touched. Idempotent: dlopen() of an already-loaded
+// image returns the same handle.
+void PLPreloadTinyAngleBackend(void) {
+    NSString *frameworks = NSBundle.mainBundle.privateFrameworksPath;
+    NSString *backend = PLAngleBackend();
+    if ([backend isEqualToString:@"vulkan"]) {
+        NSLog(@"[EGLBridge] TinyANGLE + ANGLE Vulkan (ES 3.2, via MoltenVK)");
+        // libEGL_angle_vulkan is ANGLE's Vulkan build; it needs MoltenVK
+        // (driver via the runtime ICD manifest) + the loader before any
+        // eglInitialize() call.
+        ensureMoltenVKICD();
+        egl_checked_dlopen(getMoltenVKDylibPath(), "MoltenVK (TinyANGLE VulkanANGLE)");
+        egl_preloadVulkanLoader(frameworks);
+        egl_checked_dlopen([frameworks stringByAppendingPathComponent:@"libGLESv2_angle_vulkan"],
+                           "TinyANGLE ANGLE GLES (vulkan)");
+        egl_checked_dlopen([frameworks stringByAppendingPathComponent:@"libEGL_angle_vulkan"],
+                           "TinyANGLE ANGLE EGL (vulkan)");
+    } else {
+        NSLog(@"[EGLBridge] TinyANGLE + ANGLE Metal (ES 3.0-era)");
+        egl_checked_dlopen([frameworks stringByAppendingPathComponent:@"libGLESv2_angle_metal.dylib"],
+                           "TinyANGLE ANGLE GLES (metal)");
+        egl_checked_dlopen([frameworks stringByAppendingPathComponent:@"libEGL_angle_metal"],
+                           "TinyANGLE ANGLE EGL (metal)");
     }
-    return atomic_load_explicit(&widgetMetalFrameCount, memory_order_relaxed);
+    setenv("ANGLE_BACKEND", backend.UTF8String, 1);
+    NSLog(@"[EGLBridge] TinyANGLE preload ready: backend=%@", backend);
+}
+
+uint64_t pojavSwapCount(void) {
+    return atomic_load_explicit(&widgetRenderFrameCount, memory_order_relaxed);
 }
 
 void JNI_LWJGL_changeRenderer(const char* value_c) {
+    // SimpleFPEWrapper, when enabled, must stay the image LWJGL loads: it is
+    // the only one exporting the fixed-function entry points the game calls.
+    // Callers (pojavInitOpenGL at startup) pass the EGL backend's name, which
+    // would replace JavaLauncher's absolute wrapper path and make every GL
+    // call bypass the wrapper -> glFogfv() resolves to NULL -> NPE.
+    NSString *libname = value_c ? @(value_c) : @"";
+    const char *sfpewEgl = getenv("SFPEW_EGL");
+    if (sfpewEgl && *sfpewEgl && value_c &&
+        strcmp(value_c, RENDERER_NAME_SIMPLEFPE) != 0) {
+        NSString *wrapper = [[NSBundle mainBundle].privateFrameworksPath
+            stringByAppendingPathComponent:@ RENDERER_NAME_SIMPLEFPE];
+        if ([[NSFileManager defaultManager] fileExistsAtPath:wrapper]) {
+            NSLog(@"[EGLBridge] opengl.libname kept on SimpleFPEWrapper (requested %s)",
+                  value_c);
+            libname = wrapper;
+        }
+    }
     JNIEnv *env;
     (*runtimeJavaVMPtr)->GetEnv(runtimeJavaVMPtr, (void **)&env, JNI_VERSION_1_4);
     jstring key = (*env)->NewStringUTF(env, "org.lwjgl.opengl.libname");
-    jstring value = (*env)->NewStringUTF(env, value_c);
+    jstring value = (*env)->NewStringUTF(env, libname.UTF8String);
     jclass clazz = (*env)->FindClass(env, "java/lang/System");
     jmethodID method = (*env)->GetStaticMethodID(env, clazz, "setProperty", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;");
     (*env)->CallStaticObjectMethod(env, clazz, method, key, value);
@@ -327,11 +453,17 @@ int pojavInit(BOOL useStackQueue) {
     isInputReady = 1;
     isUseStackQueueCall = useStackQueue;
     aasdl_setMainReady(@"lwjgl41_natives");
+    // Window creation follows this; a Vulkan/Metal session never reaches
+    // pojavInitOpenGL, so the per-renderer frame counter must exist now.
+    PLInstallFrameCountHooks();
     return JNI_TRUE;
 }
 
 int pojavInitOpenGL() {
     NSString *renderer = NSProcessInfo.processInfo.environment[@"AMETHYST_RENDERER"];
+    // Idempotent: JavaLauncher normally installed the frame hook before the
+    // JVM started; this covers callers that skip that early path.
+    PLInstallFrameCountHooks();
     // The Metal path exposes the host CAMetalLayer through SDL; a
     // user-installed Metal mod owns the SDL window and renders into that
     // single layer. There is no launcher GL context to create; loading a GL
@@ -350,20 +482,64 @@ int pojavInitOpenGL() {
         // GL4ES uses the private Metal ANGLE pair. libEGL_angle_metal is built
         // with ANGLE_CUSTOM_DISPATCH_LIBRARY=libGLESv2_angle_metal.dylib, so it
         // resolves the Metal companion directly instead of the shared framework
-        // pair (which stays Vulkan for LTW/MobileGL). Preload the GLES image
-        // first so dyld keeps Metal for GL4ES's own install_name lookups.
+        // pair (which stays Vulkan for LTW/MobileGL). Load both before the
+        // context is created; gl_bridge.m then routes GL4ES's own
+        // dlsym(RTLD_NEXT) lookups to this Metal EGL (set_getprocaddress +
+        // dlsym interposer), because libgl4es also links the shared Vulkan
+        // framework pair and RTLD_NEXT could hand out that context-less copy.
         NSString *frameworks = NSBundle.mainBundle.privateFrameworksPath;
-        NSLog(@"[EGLBridge] GL4ES + ANGLE Metal (private companion)");
-        NSString *metalGles = [frameworks stringByAppendingPathComponent:@"libGLESv2_angle_metal.dylib"];
-        if (![NSFileManager.defaultManager fileExistsAtPath:metalGles]) {
-            metalGles = [frameworks stringByAppendingPathComponent:@"libGLESv2_angle_metal"];
+        NSString *angleBackend = PLAngleBackend();
+        if ([angleBackend isEqualToString:@"vulkan"]) {
+            NSLog(@"[EGLBridge] GL4ES + ANGLE Vulkan (ES 3.2, via MoltenVK)");
+            // ANGLE's Vulkan build: MoltenVK ICD + loader must be ready before
+            // eglInitialize(); gl_bridge.m then routes GL4ES's own
+            // dlsym(RTLD_NEXT) lookups through g_gl4esEglHandle.
+            ensureMoltenVKICD();
+            egl_checked_dlopen(getMoltenVKDylibPath(), "MoltenVK (GL4ES VulkanANGLE)");
+            egl_preloadVulkanLoader(frameworks);
+            egl_checked_dlopen([frameworks stringByAppendingPathComponent:@"libGLESv2_angle_vulkan"],
+                               "GL4ES ANGLE GLES (vulkan)");
+            void *vulkanEgl = egl_checked_dlopen([frameworks stringByAppendingPathComponent:@"libEGL_angle_vulkan"],
+                                                 "GL4ES ANGLE EGL (vulkan)");
+            if (vulkanEgl) {
+                g_gl4esEglHandle = vulkanEgl;
+            }
+        } else {
+            // GL4ES uses the private Metal ANGLE pair. libEGL_angle_metal is built
+            // with ANGLE_CUSTOM_DISPATCH_LIBRARY=libGLESv2_angle_metal.dylib, so it
+            // resolves the Metal companion directly instead of the shared framework
+            // pair (which stays Vulkan for LTW/MobileGL). Load both before the
+            // context is created; gl_bridge.m then routes GL4ES's own
+            // dlsym(RTLD_NEXT) lookups to this Metal EGL (set_getprocaddress +
+            // dlsym interposer), because libgl4es also links the shared Vulkan
+            // framework pair and RTLD_NEXT could hand out that context-less copy.
+            NSLog(@"[EGLBridge] GL4ES + ANGLE Metal (private companion)");
+            // The gl4es constructor (initialize_gl4es -> GetHardwareExtensions)
+            // calls eglInitialize on the Metal EGL during the renderer preload
+            // below; compile the iOS <18 math-mode compat before that first
+            // entry point, not only from gl_init().
+            PLInstallMetalMathModeCompat();
+            NSString *metalGles = [frameworks stringByAppendingPathComponent:@"libGLESv2_angle_metal.dylib"];
+            if (![NSFileManager.defaultManager fileExistsAtPath:metalGles]) {
+                metalGles = [frameworks stringByAppendingPathComponent:@"libGLESv2_angle_metal"];
+            }
+            egl_checked_dlopen(metalGles, "GL4ES ANGLE GLES (metal)");
+            void *metalEgl = egl_checked_dlopen([frameworks stringByAppendingPathComponent:@"libEGL_angle_metal"],
+                               "GL4ES ANGLE EGL (metal)");
+            // libgl4es's constructor (initialize_gl4es -> GetHardwareExtensions)
+            // runs inside the renderer preload below, before gl_init() ever
+            // reaches dlsym_EGL(). That function builds its own EGL pbuffer
+            // context and queries GL through it, so publish the Metal EGL handle
+            // now: the dlsym interposer resolves egl* names through
+            // g_gl4esEglHandle and GL names through this EGL's eglGetProcAddress
+            // (PLResolveGL4ESEntry). Both sides must be the same instance.
+            if (metalEgl) {
+                g_gl4esEglHandle = metalEgl;
+            }
+            // Keep the ICD manifest as a fallback for the tinygl4angle/Vulkan path
+            // in case the custom Metal EGL is missing.
+            ensureMoltenVKICD();
         }
-        egl_checked_dlopen(metalGles, "GL4ES ANGLE GLES (metal)");
-        egl_checked_dlopen([frameworks stringByAppendingPathComponent:@"libEGL_angle_metal"],
-                           "GL4ES ANGLE EGL (metal)");
-        // Keep the ICD manifest as a fallback for the tinygl4angle/Vulkan path
-        // in case the custom Metal EGL is missing.
-        ensureMoltenVKICD();
         set_gl_bridge_tbl();
     } else if ([renderer isEqualToString:@ RENDERER_NAME_MOBILEGLUES]) {
         renderer = @ RENDERER_NAME_MOBILEGLUES;
@@ -376,7 +552,11 @@ int pojavInitOpenGL() {
         PLPreloadMobileGluesBackend();
         set_gl_bridge_tbl();
     } else if ([renderer isEqualToString:@ RENDERER_NAME_MTL_ANGLE]) {
-        ensureMoltenVKICD();
+        // TinyANGLE picks its ANGLE backend (Metal variant vs canonical
+        // Vulkan) via the "ANGLE Backend" setting; pre-load it now. On the
+        // LWJGL path libtinygl4angle/its Metal variant is already loaded and
+        // bound to its backend pair before this runs.
+        PLPreloadTinyAngleBackend();
         set_gl_bridge_tbl();
     } else if ([renderer isEqualToString:@ RENDERER_NAME_LTW]) {
         // libltw's constructor dlopens LIBGL_EGL during JVM startup, before
@@ -457,9 +637,14 @@ int pojavInitOpenGL() {
             NSLog(@"[EGLBridge] → osm_bridge_tbl installed");
         }
     } else if ([renderer isEqualToString:@ RENDERER_NAME_MOLTENVK]) {
-        // Pre-load MoltenVK version-specific dylib
-        NSString *mvkPath = getMoltenVKDylibPath();
-        dlopen(mvkPath.UTF8String, RTLD_LAZY | RTLD_GLOBAL);
+        // Native Vulkan bypasses every launcher bridge: Minecraft acquires and
+        // presents through MoltenVK directly. MoltenVK's vkQueuePresentKHR path
+        // exposes a callback so the FPS counter still sees one tick per frame
+        // that actually reaches the screen, instead of swizzling CAMetalLayer.
+        // The window is created with GLFW_NO_API, so this function may never be
+        // reached; JavaLauncher installs the same hook before JLI_Launch and
+        // the guard makes the second call a no-op.
+        PLInstallMoltenVKPresentCounter();
         set_vk_bridge_tbl();
     } else if ([renderer isEqualToString:@ RENDERER_NAME_TGLMT]) {
         // TGLMT: OpenGL 4.6 Core -> Metal (libtglmt.dylib). Không EGL,
@@ -475,6 +660,15 @@ int pojavInitOpenGL() {
             NSLog(@"[EGLBridge] TGLMT WARNING: %@", [TGLMTConfig deviceSupportNote]);
         }
         set_tglmt_bridge_tbl();
+    } else if ([renderer isEqualToString:@ RENDERER_NAME_GL4METAL]) {
+        [GL4MetalConfig applyEnvironmentFromPreferences];
+        NSString *frameworks = NSBundle.mainBundle.privateFrameworksPath;
+        NSString *gl4metalPath = [frameworks stringByAppendingPathComponent:@ RENDERER_NAME_GL4METAL];
+        if (!egl_checked_dlopen(gl4metalPath, "GL4Metal (libgl4metal.dylib)")) {
+            NSLog(@"[EGLBridge] FATAL libgl4metal.dylib missing in Frameworks — "
+                  @"rebuild payload (make dep_gl4metal) or pick another renderer");
+        }
+        set_gl4metal_bridge_tbl();
     } else if ([renderer isEqualToString:@ RENDERER_NAME_MOBILEGL]) {
         [MobileGLConfig applyEnvironmentFromPreferences];
         MobileGLBackendType backendType = [MobileGLConfig selectedBackendType];
@@ -531,6 +725,17 @@ int pojavInitOpenGL() {
     // setups; keep that here too.
     if ([renderer isEqualToString:@ RENDERER_NAME_MOLTENVK]) {
         JNI_LWJGL_changeRenderer(RENDERER_NAME_MOBILEGLUES);
+    } else if ([renderer isEqualToString:@ RENDERER_NAME_MTL_ANGLE] &&
+               [PLAngleBackend() isEqualToString:@"metal"]) {
+        // Point LWJGL at the Metal variant of the TinyANGLE binary. The
+        // canonical libtinygl4angle links the canonical Vulkan framework
+        // pair; the Metal variant is the same binary with its two-level
+        // GLES dependency redirected to the Metal ANGLE pair (already
+        // pre-loaded by JavaLauncher), so LWJGL must load it, not the
+        // canonical image, or game GL calls would bind to Vulkan.
+        NSString *metalVariant = [NSBundle.mainBundle.privateFrameworksPath
+                                  stringByAppendingPathComponent:@"libtinygl4angle_metal.dylib"];
+        JNI_LWJGL_changeRenderer(metalVariant.UTF8String);
     } else {
         JNI_LWJGL_changeRenderer(renderer.UTF8String);
     }
@@ -563,6 +768,13 @@ int pojavInitOpenGL() {
 void pojavSetWindowHint(int hint, int value) {
     if (hint == GLFW_CLIENT_API) {
         clientAPI = value;
+        // The game is about to create its own Vulkan swapchain: from here on
+        // frames present through MoltenVK without ever touching a GL bridge.
+        // Install the present counter now so the launch splash can dismiss.
+        // Metal mods reuse the same hint but present their own drawables.
+        if (value == GLFW_NO_API && !PLRendererIsMetalMod()) {
+            PLInstallMoltenVKPresentCounter();
+        }
     } else if (strcmp(getenv("AMETHYST_RENDERER"), "auto")==0 && hint == GLFW_CONTEXT_VERSION_MAJOR) {
         switch (value) {
             case 1:
@@ -590,8 +802,11 @@ void pojavMakeCurrent(basic_render_window_t* window) {
 }
 
 void* pojavCreateContext(basic_render_window_t* contextSrc) {
-    if (clientAPI == GLFW_NO_API) {
-        // Game has selected Vulkan API to render
+    if (clientAPI == GLFW_NO_API || PLRendererIsMetalMod()) {
+        // Game has selected Vulkan API to render. Nothing goes through the GL
+        // bridges, so make sure the MoltenVK present counter is installed.
+        // Metal mods return their layer here too but count via nextDrawable.
+        if (!PLRendererIsMetalMod()) PLInstallMoltenVKPresentCounter();
         return (__bridge void *)SurfaceViewController.surface.layer;
     }
 

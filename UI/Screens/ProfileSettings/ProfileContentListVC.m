@@ -76,10 +76,27 @@ typedef NS_ENUM(NSInteger, ProfileListFilter) {
 
 - (NSString *)contentDir {
     NSString *dir = [[InstalledModsManager shared] dirForCategory:self.category profile:self.profile];
-    [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-    // One-time: legacy "<name>.off" -> "off/<name>".
-    [[InstalledModsManager shared] migrateLegacyOffFilesForCategory:self.category profile:self.profile];
+    if (![self isVanillaBlockedCategory]) {
+        [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+        // One-time: legacy "<name>.off" -> "off/<name>".
+        [[InstalledModsManager shared] migrateLegacyOffFilesForCategory:self.category profile:self.profile];
+    }
     return dir;
+}
+
+- (BOOL)isVanillaBlockedCategory {
+    BOOL managesMods = [self.category isEqualToString:InstalledItemCategoryMod];
+    BOOL managesShaders = [self.category isEqualToString:InstalledItemCategoryShaderPack];
+    if (!managesMods && !managesShaders) return NO;
+    return [VersionDirectoryManager isVanillaProfile:self.profile];
+}
+
+- (void)showVanillaBlockedAlert {
+    if ([self.category isEqualToString:InstalledItemCategoryShaderPack]) {
+        [ErrorPresenter showVanillaShadersUnsupported];
+    } else {
+        [ErrorPresenter showVanillaModsUnsupported];
+    }
 }
 
 // Fill display fields straight from the file when the manifest lacks them.
@@ -214,9 +231,13 @@ typedef NS_ENUM(NSInteger, ProfileListFilter) {
     UIBarButtonItem *browseItem = [[UIBarButtonItem alloc] initWithTitle:@"Files" style:UIBarButtonItemStylePlain target:self action:@selector(browseTapped)];
     browseItem.image = [UIImage systemImageNamed:@"folder"];
     UIBarButtonItem *flex = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil];
-    UIBarButtonItem *updateAll = [[UIBarButtonItem alloc] initWithTitle:@"Update all" style:UIBarButtonItemStylePlain target:self action:@selector(updateAllTapped)];
-    updateAll.image = [UIImage systemImageNamed:@"arrow.triangle.2.circlepath"];
-    _bottomBar.items = @[importItem, flex, browseItem, flex, updateAll];
+    UIBarButtonItem *enableAll = [[UIBarButtonItem alloc] initWithTitle:@"All on" style:UIBarButtonItemStylePlain target:self action:@selector(enableAllTapped)];
+    enableAll.image = [UIImage systemImageNamed:@"checkmark.circle"];
+    enableAll.accessibilityLabel = @"Enable all";
+    UIBarButtonItem *disableAll = [[UIBarButtonItem alloc] initWithTitle:@"All off" style:UIBarButtonItemStylePlain target:self action:@selector(disableAllTapped)];
+    disableAll.image = [UIImage systemImageNamed:@"xmark.circle"];
+    disableAll.accessibilityLabel = @"Disable all";
+    _bottomBar.items = @[importItem, flex, browseItem, flex, enableAll, disableAll];
 }
 
 - (void)onTheme {
@@ -508,9 +529,37 @@ typedef NS_ENUM(NSInteger, ProfileListFilter) {
     // -> onExternalChange skips the heavy reload and just re-applies the filter.
 }
 
+- (void)enableAllTapped {
+    [self setEnabledForAllItems:YES];
+}
+
+- (void)disableAllTapped {
+    [self setEnabledForAllItems:NO];
+}
+
+- (void)setEnabledForAllItems:(BOOL)enabled {
+    if (_manifestItems.count + _orphanItems.count == 0) {
+        [ErrorPresenter showInfo:@"Nothing to toggle" message:@"No files in this tab."];
+        return;
+    }
+    NSInteger changed = [[InstalledModsManager shared] setEnabledForAllFiles:enabled category:self.category profile:self.profile];
+    if (changed == 0) {
+        [ErrorPresenter showInfo:@"Nothing changed" message:enabled ? @"All files are already enabled." : @"All files are already disabled."];
+        return;
+    }
+    [HapticManager.shared play:HapticTypeSuccess];
+    [ErrorPresenter showToast:enabled ? @"All files enabled" : @"All files disabled"];
+    // The manager posts one "enabled" notification -> onExternalChange
+    // re-applies the filter without re-parsing every archive.
+}
+
 #pragma mark - Import / share / rename / delete / browse
 
 - (void)importTapped {
+    if ([self isVanillaBlockedCategory]) {
+        [self showVanillaBlockedAlert];
+        return;
+    }
     [HapticManager.shared play:HapticTypeLight];
     UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initWithDocumentTypes:@[@"public.data"] inMode:UIDocumentPickerModeImport];
     picker.delegate = self;
@@ -519,6 +568,10 @@ typedef NS_ENUM(NSInteger, ProfileListFilter) {
 }
 
 - (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    if ([self isVanillaBlockedCategory]) {
+        [self showVanillaBlockedAlert];
+        return;
+    }
     BOOL isMod = [self.category isEqualToString:InstalledItemCategoryMod];
     NSString *dir = [self contentDir];
     NSUInteger imported = 0;
@@ -699,46 +752,12 @@ typedef NS_ENUM(NSInteger, ProfileListFilter) {
     }];
 }
 
-- (void)updateAllTapped {
-    if (_manifestItems.count == 0) {
-        [ErrorPresenter showInfo:@"Nothing to update" message:@"No managed files in this tab."];
-        return;
-    }
-    NSMutableArray *pending = [NSMutableArray array];
-    for (NSUInteger i = 0; i < _manifestItems.count; i++) {
-        if (i < _checkResults.count && [_checkResults[i][@"status"] isEqualToString:@"update"]) {
-            NSMutableDictionary *m = [_manifestItems[i] mutableCopy];
-            m[@"latest_url"] = _checkResults[i][@"latest_url"] ?: @"";
-            m[@"latest_filename"] = _checkResults[i][@"latest_filename"] ?: m[@"filename"];
-            m[@"latest_version"] = _checkResults[i][@"latest_version"] ?: @"";
-            [pending addObject:m];
-        }
-    }
-    if (pending.count == 0) {
-        [ErrorPresenter showSuccess:@"Up to date" message:@"Everything is already on the latest version."];
-        return;
-    }
-    __weak typeof(self) weakSelf = self;
-    [AppSheet showConfirmWithTitle:@"Update all?" message:[NSString stringWithFormat:@"%lu files", (unsigned long)pending.count] confirmTitle:@"Update" destructive:NO onConfirm:^{
-        [weakSelf updateQueue:[pending copy]];
-    }];
-}
-
-- (void)updateQueue:(NSArray *)queue {
-    if (queue.count == 0) {
-        [self reloadContent];
-        return;
-    }
-    NSMutableArray *rest = [queue mutableCopy];
-    NSDictionary *first = rest[0];
-    [rest removeObjectAtIndex:0];
-    __weak typeof(self) weakSelf = self;
-    [self installWithDependenciesForItem:first isUpdate:YES done:^{
-        [weakSelf updateQueue:[rest copy]];
-    }];
-}
-
 - (void)installWithDependenciesForItem:(NSDictionary *)item isUpdate:(BOOL)isUpdate done:(void(^)(void))done {
+    if ([self isVanillaBlockedCategory]) {
+        [self showVanillaBlockedAlert];
+        if (done) done();
+        return;
+    }
     NSString *projectId = item[@"project_id"];
     if (![projectId isKindOfClass:[NSString class]] || projectId.length == 0) {
         if (done) done();
@@ -859,6 +878,12 @@ typedef NS_ENUM(NSInteger, ProfileListFilter) {
 
 - (void)downloadSingleJob:(NSDictionary *)job completion:(void(^)(BOOL ok))completion {
     NSString *recordCategory = job[@"recordCategory"] ?: self.category;
+    BOOL managesMods = [recordCategory isEqualToString:InstalledItemCategoryMod];
+    BOOL managesShaders = [recordCategory isEqualToString:InstalledItemCategoryShaderPack];
+    if ((managesMods || managesShaders) && [VersionDirectoryManager isVanillaProfile:self.profile]) {
+        if (completion) completion(NO);
+        return;
+    }
     NSString *filename = job[@"filename"];
     NSString *dir = [[InstalledModsManager shared] dirForCategory:recordCategory profile:self.profile];
     NSString *targetPath = [dir stringByAppendingPathComponent:filename];
