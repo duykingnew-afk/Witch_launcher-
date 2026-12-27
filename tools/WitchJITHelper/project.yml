@@ -3,7 +3,7 @@ name: WitchJITHelper
 options:
   bundleIdPrefix: com.witch
   deploymentTarget:
-    iOS: "17.4"
+    iOS: "16.0"
   createIntermediateGroups: true
 
 settings:
