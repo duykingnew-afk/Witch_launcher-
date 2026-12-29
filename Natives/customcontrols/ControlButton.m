@@ -12,6 +12,14 @@
 #define INSERT_VALUE(KEY, VALUE) \
   string = [string stringByReplacingOccurrencesOfString:[NSString stringWithFormat:@"${%@}", @(KEY)] withString:VALUE];
 
+@interface ControlButton ()
+@property(nonatomic) CAGradientLayer *glassSheenLayer;
+@property(nonatomic) CAShapeLayer *glassRimLayer;
+@property(nonatomic) CALayer *glassPressLayer;
+- (void)installGlassLayers;
+- (void)updateGlassLayers;
+@end
+
 @implementation ControlButton
 
 + (void)load {
@@ -37,6 +45,22 @@
     instance.titleLabel.textAlignment = NSTextAlignmentCenter;
     instance.properties = propArray;
 
+    // iOS 27-style glass: continuous corners and a semibold label with a soft
+    // shadow, so the text stays readable over bright game scenes.
+    instance.layer.cornerCurve = kCACornerCurveContinuous;
+    instance.titleLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
+    instance.titleLabel.layer.shadowColor = UIColor.blackColor.CGColor;
+    instance.titleLabel.layer.shadowOpacity = 0.35;
+    instance.titleLabel.layer.shadowRadius = 1.5;
+    instance.titleLabel.layer.shadowOffset = CGSizeMake(0, 1);
+
+    // Cache each button as one bitmap, so the rounded clip, glass layers and
+    // label are composited as a single layer every frame instead of being
+    // re-masked each time.
+    instance.layer.rasterizationScale = UIScreen.mainScreen.scale;
+    instance.layer.shouldRasterize = YES;
+    [instance installGlassLayers];
+
     return instance;
 }
 
@@ -58,6 +82,77 @@
     return [self initWithProperties:localProp];
 }
 */
+
+#pragma mark - Glass look
+
+// Static glass: a top sheen, a 1 px rim light and a press layer. They are plain
+// layers, so they are only redrawn on size or style changes and during the
+// short press fade, never on every game frame.
+- (void)installGlassLayers {
+    if (self.glassSheenLayer) return;
+
+    CAGradientLayer *sheen = [CAGradientLayer layer];
+    sheen.colors = @[
+        (id)[UIColor colorWithWhite:1.0 alpha:0.24].CGColor,
+        (id)[UIColor colorWithWhite:1.0 alpha:0.0].CGColor
+    ];
+    sheen.locations = @[@0.0, @0.6];
+    sheen.startPoint = CGPointMake(0.5, 0.0);
+    sheen.endPoint = CGPointMake(0.5, 1.0);
+
+    CAShapeLayer *rim = [CAShapeLayer layer];
+    rim.fillColor = nil; // stroke only, no fill inside the rim
+    rim.strokeColor = [UIColor colorWithWhite:1.0 alpha:0.32].CGColor;
+    rim.lineWidth = 1.0 / UIScreen.mainScreen.scale;
+
+    CALayer *press = [CALayer layer];
+    press.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.2].CGColor;
+    press.opacity = 0.0;
+
+    // Keep these under the title label, which is also one of the sublayers.
+    [self.layer insertSublayer:press atIndex:0];
+    [self.layer insertSublayer:rim atIndex:0];
+    [self.layer insertSublayer:sheen atIndex:0];
+
+    self.glassSheenLayer = sheen;
+    self.glassRimLayer = rim;
+    self.glassPressLayer = press;
+    [self updateGlassLayers];
+}
+
+- (void)updateGlassLayers {
+    if (!self.glassSheenLayer) return;
+
+    CGRect bounds = self.bounds;
+    CGFloat lineWidth = self.glassRimLayer.lineWidth;
+    CGFloat radius = MAX(0.0, self.layer.cornerRadius - lineWidth / 2.0);
+    CGRect rimRect = CGRectInset(bounds, lineWidth / 2.0, lineWidth / 2.0);
+
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.glassSheenLayer.frame = bounds;
+    self.glassPressLayer.frame = bounds;
+    self.glassRimLayer.frame = bounds;
+    self.glassRimLayer.path = [UIBezierPath bezierPathWithRoundedRect:rimRect cornerRadius:radius].CGPath;
+    // If the layout sets its own stroke, leave that alone and skip the rim.
+    self.glassRimLayer.hidden = self.layer.borderWidth > 0;
+    [CATransaction commit];
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    [self updateGlassLayers];
+}
+
+// Fade a light layer instead of scaling the button. self.frame is read for hit
+// tests and snapping, and a view or layer transform would change it.
+- (void)setHighlighted:(BOOL)highlighted {
+    [super setHighlighted:highlighted];
+    [CATransaction begin];
+    [CATransaction setAnimationDuration:highlighted ? 0.08 : 0.22];
+    self.glassPressLayer.opacity = highlighted ? 1.0 : 0.0;
+    [CATransaction commit];
+}
 
 - (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event {
     [super touchesBegan:touches withEvent:event];
@@ -200,6 +295,7 @@
     self.layer.borderColor = [convertARGB2UIColor(propStrokeColor) CGColor];
     self.layer.cornerRadius = MIN(self.frame.size.width, self.frame.size.height) / 200.0 * propCornerRadius;
     self.layer.borderWidth = propStrokeWidth;
+    [self updateGlassLayers];
 
     [UIView performWithoutAnimation:^{
         [self setTitle:self.properties[@"name"] forState:UIControlStateNormal];
