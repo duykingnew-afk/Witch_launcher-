@@ -70,6 +70,7 @@
             @"widget_cpu_style": @"percent",
             @"widget_scale": @(100),
             @"widget_position": @"",
+            @"widget_island_position": @"",
             @"mainsidebar_portrait": @"bottom",
             @"mainsidebar_landscape": @"left",
             @"profile_tabbar_portrait": @"bottom",

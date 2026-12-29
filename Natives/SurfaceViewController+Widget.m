@@ -15,6 +15,13 @@
 - (void)refreshMenuItems;
 @end
 
+@interface SurfaceViewController (WidgetIsland)
+- (CGFloat)widgetPanelFullWidth;
+- (CGRect)widgetIslandPanelFrame;
+- (void)widgetLayoutIslandPillItems:(NSArray<UIView *> *)items;
+- (void)widgetLoadNormPositionForDesign;
+@end
+
 // FidelityFX frame generation stats (ffx_bridge.cpp, C linkage).
 extern void ffxfg_get_frame_stats(float *outFps);
 
@@ -25,6 +32,7 @@ static double widgetLastFpsTime;
 static CGPoint widgetDragStartCenter;
 static double widgetNormX = 0.5;
 static double widgetNormY = 0.12;
+static NSInteger widgetPositionDesign = -1;
 
 static const CGFloat kWarnThreshold = 75.0;
 static const CGFloat kCriticalThreshold = 90.0;
@@ -38,6 +46,13 @@ static const CGFloat kBatteryTempCriticalC = 42.0;
 static const CGFloat kBatWarnPct = 20.0;
 static const CGFloat kBatCriticalPct = 10.0;
 static const CGFloat kWidgetMinW = 170;
+// Island Time copies the iPhone Dynamic Island: a solid black capsule 37 pt
+// tall, the clock on the left, the metrics on the right and a gap where the
+// camera sits in the middle.
+static const CGFloat kIslandPillH = 37.0;
+static const CGFloat kIslandPillMinW = 126.0;
+static const CGFloat kIslandCameraGap = 40.0;
+static const CGFloat kIslandPanelRadius = 24.0;
 static double widgetCpuAvg = -1.0;
 static double widgetGpuUsage = -1.0;
 static double widgetTempC = -1.0;
@@ -107,6 +122,25 @@ static TMWidgetDesign widgetCurrentDesign(void) {
     if ([value isEqualToString:@"tv-box"]) return TMWidgetDesignTVBox;
     if ([value isEqualToString:@"tv-side"]) return TMWidgetDesignTVSide;
     return TMWidgetDesignSleekCompact;
+}
+
+static BOOL widgetIslandTimeActive(void) {
+    return widgetCurrentDesign() == TMWidgetDesignIslandTime;
+}
+
+// The camera lens drawn into the Island Time pill. It is a named sublayer, so the
+// tick and the layout can find it again without adding a property.
+static CAShapeLayer *widgetIslandLens(CALayer *host, BOOL create) {
+    for (CALayer *sub in host.sublayers) {
+        if ([sub isKindOfClass:[CAShapeLayer class]] && [sub.name isEqualToString:@"islandLens"]) {
+            return (CAShapeLayer *)sub;
+        }
+    }
+    if (!create) return nil;
+    CAShapeLayer *lens = [CAShapeLayer layer];
+    lens.name = @"islandLens";
+    [host addSublayer:lens];
+    return lens;
 }
 
 static BOOL widgetDesignIsHorizontal(TMWidgetDesign design) {
@@ -1062,7 +1096,7 @@ static UIColor *widgetPingColor(double ms) {
 }
 
 - (void)buildWidgetPanel {
-    CGFloat panelW = MIN(220, self.view.bounds.size.width * 0.6);
+    CGFloat panelW = [self widgetPanelFullWidth];
 
     self.widgetPanelBackdrop = [[UIView alloc] initWithFrame:self.view.bounds];
     self.widgetPanelBackdrop.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
@@ -1118,13 +1152,13 @@ static UIColor *widgetPingColor(double ms) {
 // snapshot taken at setup time (which never showed the perf entry).
 - (void)widgetPanelReloadItems {
     if (!self.widgetPanelView) return;
-    CGFloat panelW = self.widgetPanelView.bounds.size.width;
+    CGFloat panelW = [self widgetPanelFullWidth];
     for (UIView *sub in self.widgetPanelView.subviews.copy) {
         [sub removeFromSuperview];
     }
     NSInteger count = self.menuArray.count;
     CGRect frame = self.widgetPanelView.frame;
-    frame.size.height = 6 + count * 46 + 6;
+    frame.size = CGSizeMake(panelW, 6 + count * 46 + 6);
     self.widgetPanelView.frame = frame;
 
     CGFloat py = 6;
@@ -1229,32 +1263,55 @@ static UIColor *widgetPingColor(double ms) {
     if (b.width > 0 && b.height > 0) {
         NSString *pos = [NSString stringWithFormat:@"%.3f,%.3f",
             self.widgetView.center.x / b.width, self.widgetView.center.y / b.height];
-        setPrefObject(@"general.widget_position", pos);
+        // Island Time keeps its own spot; the other designs share one.
+        setPrefObject(widgetIslandTimeActive() ? @"general.widget_island_position" : @"general.widget_position", pos);
     }
 }
 
 - (void)widgetLayoutPanel:(BOOL)offscreen {
-    CGFloat panelW = self.widgetPanelView.bounds.size.width;
-    CGFloat cx = self.view.bounds.size.width / 2;
+    if (widgetIslandTimeActive()) {
+        // Island Time: the card grows out of the pill. Collapsed, it sits exactly on the
+        // pill; open, it hangs from the pill's top edge.
+        self.widgetPanelView.frame = offscreen ? self.widgetView.frame : [self widgetIslandPanelFrame];
+        self.widgetPanelView.layer.cornerRadius = offscreen ? kIslandPillH / 2.0 : kIslandPanelRadius;
+        return;
+    }
+    CGFloat panelW = [self widgetPanelFullWidth];
     CGFloat cy = self.view.bounds.size.height / 2;
+    self.widgetPanelView.layer.cornerRadius = 16;
+    self.widgetPanelView.bounds = CGRectMake(0, 0, panelW, self.widgetPanelView.bounds.size.height);
     self.widgetPanelView.center = CGPointMake(offscreen ? -panelW / 2 : panelW / 2 + 12, cy);
 }
 
-- (void)widgetRepositionFromDefaults {
-    if (!self.widgetView || self.view.bounds.size.width == 0) return;
-
+// Loads the normalised spot for the current design into widgetNormX/Y without moving
+// the view, so the next layout pass places it at the new size. Island Time keeps its
+// own spot and starts 11 pt below the top edge, like the Dynamic Island; the other
+// designs share the spot they have always used.
+- (void)widgetLoadNormPositionForDesign {
+    BOOL island = widgetIslandTimeActive();
+    CGSize b = self.view.bounds.size;
     CGPoint p = CGPointMake(0.5, 0.12);
-    NSString *saved = getPrefObject(@"general.widget_position");
+    if (island && b.height > 0) {
+        CGFloat centerY = 11.0 + kIslandPillH * widgetPrefScale() / 2.0;
+        p = CGPointMake(0.5, centerY / b.height);
+    }
+    NSString *saved = getPrefObject(island ? @"general.widget_island_position" : @"general.widget_position");
     if ([saved isKindOfClass:[NSString class]] && saved.length > 0) {
         NSArray<NSString *> *parts = [saved componentsSeparatedByString:@","];
         if (parts.count == 2) {
             p = CGPointMake([parts[0] doubleValue], [parts[1] doubleValue]);
         }
     }
+    widgetNormX = MAX(0.02, MIN(0.98, p.x));
+    widgetNormY = MAX(0.02, MIN(0.98, p.y));
+}
+
+- (void)widgetRepositionFromDefaults {
+    if (!self.widgetView || self.view.bounds.size.width == 0) return;
+
+    [self widgetLoadNormPositionForDesign];
     CGSize b = self.view.bounds.size;
-    [self widgetSetCenter:CGPointMake(
-        b.width * MAX(0.02, MIN(0.98, p.x)),
-        b.height * MAX(0.02, MIN(0.98, p.y)))];
+    [self widgetSetCenter:CGPointMake(b.width * widgetNormX, b.height * widgetNormY)];
 
     if (self.widgetPanelView) {
         self.widgetPanelBackdrop.frame = self.view.bounds;
@@ -1264,19 +1321,59 @@ static UIColor *widgetPingColor(double ms) {
 
 #pragma mark - Panel
 
+- (CGFloat)widgetPanelFullWidth {
+    return MIN(220.0, self.view.bounds.size.width * 0.6);
+}
+
+// Island Time's card hangs from the pill's top edge, centred under the pill and kept
+// on screen with an 8 pt margin.
+- (CGRect)widgetIslandPanelFrame {
+    CGRect pill = self.widgetView.frame;
+    CGFloat w = [self widgetPanelFullWidth];
+    CGFloat h = 6 + (CGFloat)self.menuArray.count * 46 + 6;
+    CGFloat x = CGRectGetMidX(pill) - w / 2.0;
+    x = MAX(8.0, MIN(x, self.view.bounds.size.width - w - 8.0));
+    CGFloat y = MAX(8.0, MIN(CGRectGetMinY(pill), self.view.bounds.size.height - h - 8.0));
+    return CGRectMake(x, y, w, h);
+}
+
 - (void)widgetOpenPanel {
     if (!self.widgetPanelView.hidden) return;
     // Recompute the action list first (start/stop recording depends on the
     // live recorder state) and rebuild the buttons to match it.
     [self refreshMenuItems];
     [self widgetPanelReloadItems];
+    BOOL island = widgetIslandTimeActive();
     self.widgetPanelView.hidden = NO;
     self.widgetPanelBackdrop.hidden = NO;
+    if (island) {
+        // The pill turns into the card: the card starts exactly on the pill, the pill
+        // hides while the card is open, and the rows fade in once the card has landed.
+        self.widgetView.hidden = YES;
+        self.widgetPanelView.backgroundColor = UIColor.blackColor;
+        self.widgetPanelView.layer.cornerCurve = kCACornerCurveContinuous;
+        self.widgetPanelBackdrop.backgroundColor = UIColor.clearColor;
+        for (UIView *button in self.widgetPanelView.subviews) {
+            button.alpha = 0;
+        }
+    } else {
+        self.widgetPanelView.backgroundColor = [UIColor colorWithWhite:0.09 alpha:0.85];
+        self.widgetPanelView.layer.cornerCurve = kCACornerCurveCircular;
+        self.widgetPanelBackdrop.backgroundColor = [UIColor colorWithWhite:0 alpha:0.15];
+    }
     [self widgetLayoutPanel:YES];
-    [UIView animateWithDuration:0.28 delay:0 usingSpringWithDamping:0.85 initialSpringVelocity:0.5
+    [UIView animateWithDuration:(island ? 0.42 : 0.28) delay:0
+        usingSpringWithDamping:(island ? 0.78 : 0.85) initialSpringVelocity:0.5
         options:UIViewAnimationOptionCurveEaseOut animations:^{
         [self widgetLayoutPanel:NO];
     } completion:nil];
+    if (island) {
+        [UIView animateWithDuration:0.25 delay:0.12 options:UIViewAnimationOptionCurveEaseOut animations:^{
+            for (UIView *button in self.widgetPanelView.subviews) {
+                button.alpha = 1;
+            }
+        } completion:nil];
+    }
 }
 
 - (void)widgetClosePanel {
@@ -1287,6 +1384,24 @@ static UIColor *widgetPingColor(double ms) {
     if (self.widgetPanelView.hidden) {
         self.widgetPanelBackdrop.hidden = YES;
         if (completion) completion();
+        return;
+    }
+    if (widgetIslandTimeActive()) {
+        // The card folds back into the pill: the rows fade first, then the card shrinks
+        // onto the pill, and the tick brings the pill back once the card has landed.
+        [UIView animateWithDuration:0.12 animations:^{
+            for (UIView *button in self.widgetPanelView.subviews) {
+                button.alpha = 0;
+            }
+        }];
+        [UIView animateWithDuration:0.32 delay:0.06 options:UIViewAnimationOptionCurveEaseInOut animations:^{
+            [self widgetLayoutPanel:YES];
+        } completion:^(BOOL finished) {
+            self.widgetPanelView.hidden = YES;
+            self.widgetPanelBackdrop.hidden = YES;
+            [self widgetTick];
+            if (completion) completion();
+        }];
         return;
     }
     [UIView animateWithDuration:0.22 delay:0 options:UIViewAnimationOptionCurveEaseIn animations:^{
@@ -1373,14 +1488,29 @@ static UIColor *widgetPingColor(double ms) {
             [self animateMenuScale:1 duration:0.25];
         }
     }
-    self.widgetView.hidden = !widgetOn || menuOpen;
+    TMWidgetDesign design = widgetCurrentDesign();
+    BOOL islandTime = design == TMWidgetDesignIslandTime;
+    // While the island card is open it stands in for the island.
+    BOOL islandExpanded = islandTime && self.widgetPanelView && !self.widgetPanelView.hidden;
+    self.widgetView.hidden = !widgetOn || menuOpen || islandExpanded;
     if (!widgetOn || menuOpen) return;
 
-    // Adjustable backdrop: 0 = fully transparent, 80 = fairly dark
-    CGFloat bgAlpha = MAX(0.0, MIN(0.8, getPrefFloat(@"general.widget_bg_opacity") / 100.0));
-    self.widgetView.backgroundColor = [UIColor colorWithWhite:0 alpha:bgAlpha];
+    if ((NSInteger)design != widgetPositionDesign) {
+        // The design changed: take this design's own spot before the layout pass.
+        widgetPositionDesign = (NSInteger)design;
+        [self widgetLoadNormPositionForDesign];
+    }
 
-    TMWidgetDesign design = widgetCurrentDesign();
+    // Adjustable backdrop: 0 = fully transparent, 80 = fairly dark.
+    // Island Time copies the Dynamic Island, so it is always solid black.
+    CGFloat bgAlpha = MAX(0.0, MIN(0.8, getPrefFloat(@"general.widget_bg_opacity") / 100.0));
+    if (islandTime) bgAlpha = 1.0;
+    self.widgetView.backgroundColor = [UIColor colorWithWhite:0 alpha:bgAlpha];
+    self.widgetView.layer.cornerRadius = islandTime ? kIslandPillH / 2.0 : 14.0;
+    self.widgetView.layer.cornerCurve = islandTime ? kCACornerCurveContinuous : kCACornerCurveCircular;
+    CAShapeLayer *lens = widgetIslandLens(self.widgetView.layer, NO);
+    lens.hidden = !islandTime;
+
     BOOL horizontalDesign = widgetDesignIsHorizontal(design);
     BOOL lineDesign = widgetDesignIsLine(design);
     BOOL ringDesign = widgetDesignUsesRings(design);
@@ -2220,6 +2350,69 @@ static UIColor *widgetPingColor(double ms) {
     [self widgetCommitSize:CGSizeMake(width, y + yPad - 3)];
 }
 
+// Island Time: the clock sits left of the camera lens and the metrics sit right of
+// it, all inside one black capsule the height of the Dynamic Island.
+- (void)widgetLayoutIslandPillItems:(NSArray<UIView *> *)items {
+    UILabel *clock = self.widgetClockLabel;
+    CGFloat pillH = kIslandPillH;
+    CGFloat padX = 14;
+    CGFloat sideGap = 10;
+    CGFloat metricGap = 7;
+    CGFloat maxW = MIN(360.0, self.view.bounds.size.width - 16.0);
+
+    // Bigger type than the line design, so the island reads at a glance.
+    clock.font = [UIFont monospacedDigitSystemFontOfSize:15 weight:UIFontWeightSemibold];
+    NSMutableArray<UILabel *> *metrics = [NSMutableArray array];
+    for (UIView *item in items) {
+        if (item == clock || ![item isKindOfClass:[UILabel class]]) continue;
+        UILabel *label = (UILabel *)item;
+        label.font = [UIFont fontWithDescriptor:label.font.fontDescriptor
+                                           size:round(label.font.pointSize * 1.25)];
+        [metrics addObject:label];
+    }
+
+    CGFloat clockW = ceil([clock sizeThatFits:CGSizeMake(CGFLOAT_MAX, pillH)].width);
+    NSMutableArray<NSNumber *> *widths = [NSMutableArray array];
+    CGFloat metricsW = 0;
+    for (UILabel *label in metrics) {
+        CGFloat w = MAX(16.0, ceil([label sizeThatFits:CGSizeMake(CGFLOAT_MAX, pillH)].width));
+        [widths addObject:@(w)];
+        metricsW += w;
+    }
+    if (metrics.count > 1) metricsW += metricGap * (metrics.count - 1);
+
+    // Clock | side gap | camera gap | side gap | metrics | padding. Metrics shrink to fit.
+    CGFloat fixedW = padX + clockW + sideGap + kIslandCameraGap + sideGap + padX;
+    CGFloat availableW = MAX(40.0, maxW - fixedW);
+    CGFloat shrink = metricsW > availableW ? availableW / metricsW : 1.0;
+    CGFloat pillW = MAX(kIslandPillMinW, MIN(maxW, fixedW + metricsW * shrink));
+
+    clock.frame = CGRectMake(padX, 0, clockW, pillH);
+    CGFloat x = padX + clockW + sideGap + kIslandCameraGap + sideGap;
+    for (NSUInteger i = 0; i < metrics.count; i++) {
+        UILabel *label = metrics[i];
+        CGFloat w = widths[i].doubleValue * shrink;
+        label.frame = CGRectMake(x, 0, w, pillH);
+        x += w + metricGap * shrink;
+    }
+
+    // The lens sits in the middle of the camera gap. Its geometry changes on every
+    // tick, so the change must not animate.
+    CGFloat lensD = 11.0;
+    CGFloat lensX = padX + clockW + sideGap + kIslandCameraGap / 2.0;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    CAShapeLayer *lens = widgetIslandLens(self.widgetView.layer, YES);
+    lens.hidden = NO;
+    lens.frame = CGRectMake(lensX - lensD / 2.0, (pillH - lensD) / 2.0, lensD, lensD);
+    lens.path = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(0, 0, lensD, lensD)].CGPath;
+    lens.fillColor = [UIColor colorWithWhite:0.12 alpha:1.0].CGColor;
+    [CATransaction commit];
+
+    self.widgetEmptyIcon.hidden = YES;
+    [self widgetCommitSize:CGSizeMake(pillW, pillH)];
+}
+
 - (void)widgetLayoutLineDesign:(TMWidgetDesign)design {
     BOOL cpuOn = getPrefBool(@"general.widget_show_cpu");
     BOOL gpuOn = getPrefBool(@"general.widget_show_gpu");
@@ -2264,6 +2457,11 @@ static UIColor *widgetPingColor(double ms) {
         self.widgetEmptyIcon.hidden = NO;
         self.widgetEmptyIcon.frame = CGRectMake((kWidgetMinW - 26) / 2, 9, 26, 26);
         [self widgetCommitSize:CGSizeMake(kWidgetMinW, 44)];
+        return;
+    }
+
+    if (design == TMWidgetDesignIslandTime) {
+        [self widgetLayoutIslandPillItems:items];
         return;
     }
 
