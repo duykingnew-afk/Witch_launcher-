@@ -54,11 +54,10 @@
     instance.titleLabel.layer.shadowRadius = 1.5;
     instance.titleLabel.layer.shadowOffset = CGSizeMake(0, 1);
 
-    // Cache each button as one bitmap, so the rounded clip, glass layers and
-    // label are composited as a single layer every frame instead of being
-    // re-masked each time.
-    instance.layer.rasterizationScale = UIScreen.mainScreen.scale;
-    instance.layer.shouldRasterize = YES;
+    // Clip the glass layers to the rounded shape. Without this their square
+    // corners show outside the button. Rasterizing each button would not clip
+    // them and keeps a bitmap per button in memory, so it is not used.
+    instance.layer.masksToBounds = YES;
     [instance installGlassLayers];
 
     return instance;
