@@ -1201,6 +1201,13 @@ int launchJVMWithArgs(NSString *username, id launchTarget, int width, int height
 
     BOOL donationActive = NO;
     uint64_t donationPoolBytes = 0;
+    // Auto RAM keeps the heap at the Jetsam-safe size and never asks for donor
+    // memory, so the default setup does not depend on the donor processes.
+    if (!manualAllocation && allocmem > safeHeap) {
+        NSLog(@"[JavaLauncher] Auto RAM: heap %d MB -> Jetsam-safe %d MB, donation skipped",
+              allocmem, safeHeap);
+        allocmem = safeHeap;
+    }
     if (allocmem > safeHeap) {
         donationPoolBytes = WitchRamDonationPoolBytesForHeapMB(allocmem);
         if (WitchRamDonorPrepare(donationPoolBytes)) {

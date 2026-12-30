@@ -80,6 +80,12 @@ NSInteger WitchAutoHeapMBForNative(NSInteger nativeMB)
     total = MIN(total, (NSInteger)((double)physical * kWitchMaxTotalRatio));
     NSInteger heap = total - nativeMB;
     heap = MAX(heap, kWitchMinHeapMB);
+    // Without the extended memory entitlement the process gets about 2 GiB, and a
+    // heap above the Jetsam-safe size only works through RAM donation. Auto mode
+    // stays at the safe size so the default setup does not depend on donors.
+    if (!WitchHasExtendedMemoryEntitlement()) {
+        heap = MIN(heap, WitchSafeHeapMBForNative(nativeMB));
+    }
     return MIN(heap, WitchMaxHeapMBForNative(nativeMB));
 }
 
